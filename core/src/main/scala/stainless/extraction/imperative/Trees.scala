@@ -4,6 +4,9 @@ package stainless
 package extraction
 package imperative
 
+import inox.collections.*
+
+
 import inox.utils.Position
 import inox.transformers.Transformer
 import stainless.transformers.TreeTransformer
@@ -14,7 +17,7 @@ trait Trees extends oo.Trees with Definitions { self =>
   def sigmaTypeWrap(params: Seq[ValDef], to: Type): Type = params match {
     case Seq() => to
     case more =>
-      val isTrueSigma = typeOps.variablesOf(to).intersect(more.map(_.toVariable).toSet).nonEmpty
+      val isTrueSigma = typeOps.variablesOf(to).intersect(more.map(_.toVariable).toOrderedSet).nonEmpty
       if isTrueSigma then SigmaType(more, to)
       else TupleType(more.map(_.tpe) :+ to)
   }
@@ -275,7 +278,7 @@ trait Trees extends oo.Trees with Definitions { self =>
     case _ => super.extractFlag(name, args)
   }
 
-  override def getDeconstructor(that: inox.ast.Trees): inox.ast.TreeDeconstructor { val s: self.type; val t: that.type } = that match {
+  override protected def getDeconstructor(that: inox.ast.Trees): inox.ast.TreeDeconstructor { val s: self.type; val t: that.type } = that match {
     case tree: (Trees & that.type) => // The `& that.type` trick allows to convince scala that `tree` and `that` are actually equal...
       class DeconstructorImpl(override val s: self.type, override val t: tree.type & that.type) extends ConcreteTreeDeconstructor(s, t)
       new DeconstructorImpl(self, tree)
@@ -730,7 +733,7 @@ class ExprOps(override val trees: Trees) extends oo.ExprOps(trees) { self =>
   }
 
   override def freshenLocals(expr: Expr): Expr = {
-    new ImperativeFreshener().transform(expr, Map.empty[Identifier, Identifier])
+    new ImperativeFreshener().transform(expr, OrderedMap.empty[Identifier, Identifier])
   }
 
 }

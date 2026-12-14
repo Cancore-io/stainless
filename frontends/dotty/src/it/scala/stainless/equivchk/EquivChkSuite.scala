@@ -8,25 +8,30 @@ import extraction.xlang.{TreeSanitizer, trees as xt}
 import inox.{OptionValue, TestSilentReporter}
 import stainless.equivchk.EquivalenceCheckingReport.Status
 import stainless.extraction.utils.DebugSymbols
+import stainless.extraction.ExtractionSummary
 
 import java.io.File
 import scala.concurrent.Await
 import scala.concurrent.duration.*
 import scala.util.{Failure, Success, Try}
-import _root_.io.circe.JsonObject
 
 class EquivChkSuite extends ComponentTestSuite {
   override val component: EquivalenceCheckingComponent.type = EquivalenceCheckingComponent
 
   override def configurations = super.configurations.map { seq =>
     Seq(
-      inox.optTimeout(4.seconds),
+      // The budget of the suite bounds its queries, and the timeout is only a backstop. A calibration run
+      // keeps a short one, as its generous limits would let the queries that are inconclusive run long.
+      inox.optTimeout(if (Calibration.enabled) 4.seconds else 30.seconds),
       termination.optInferMeasures(true),
       termination.optCheckMeasures(YesNoOnly.Yes),
     ) ++ seq
   }
 
   override protected def optionsString(options: inox.Options): String = ""
+
+  // Equivalence checking moves on to its next strategy when a verification condition is inconclusive
+  override protected def calibratedByOutcome: Boolean = true
 
   import EquivChkSuite._
 
@@ -35,21 +40,27 @@ class EquivChkSuite extends ComponentTestSuite {
   for (Benchmark(benchmarkDir, runs, programSymbols) <- benchmarkData) {
     for (Run(num, conf) <- runs) {
       val testName = s"$benchmarkDir${num.map(n => s" (variant $n)").getOrElse("")}"
-      if (ignoredTests.exists { case (dir, variant) => dir == benchmarkDir && variant == num }) {
+      // The name of the benchmark in the budget of the suite and in its calibration
+      val name = s"equivalence/$benchmarkDir${num.map(n => s"/$n").getOrElse("")}"
+      if (ignoredTests.exists { case (dir, variant) => dir == benchmarkDir && variant == num } ||
+          skippedByTags(name)) {
         test(testName, _ => Ignore)(())
       } else {
-        test(testName, ctx => filter(ctx, benchmarkDir)) { ctx0 ?=>
+        test(testName, ctx => filter(ctx, benchmarkDir)) { ctx0 ?=> budgeted(name, testName, ctx0.options) { extra =>
+          // The options of the benchmark's configuration override the step of a calibration run, which
+          // overrides the budget. They are added in turn, as the first of two values of an option wins.
           val opts = Seq(
             optModels(conf.models.toSeq.sorted),
             optCompareFuns(conf.candidates.toSeq.sorted),
             optSilent(true)) ++
             conf.timeout.map(inox.optTimeout.apply) ++
-            conf.z3Rlimit.map(inox.solvers.smtlib.optZ3Rlimit.apply) ++
+            conf.z3Rlimit.map(r => inox.solvers.smtlib.optZ3Rlimit(r)) ++
             conf.unrollBound.map(inox.solvers.unrolling.optUnrollBound.apply) ++
             conf.norm.map(optNorm.apply).toSeq ++
             conf.n.map(optN.apply).toSeq ++
             conf.initScore.map(optInitScore.apply).toSeq ++
             conf.maxPerm.map(optMaxPerm.apply).toSeq
+          for (_ <- 1 to Calibration.idShift) FreshIdentifier("shift")
           val ids = programSymbols.functions.keySet.toSeq
           val programSymbols2 = {
             if (conf.tests.isEmpty) programSymbols
@@ -60,12 +71,13 @@ class EquivChkSuite extends ComponentTestSuite {
             }
           }
           // Uncomment the `.copy(...)` to print equiv. chk. output
-          val ctx = ctx0.withOpts(opts*)//.copy(reporter = new inox.DefaultReporter(Set(DebugSectionEquivChk)))
+          val ctx = Seq(budgetOptions(name, ctx0.options), extra, opts).foldLeft(ctx0)(_.withOpts(_*))//.copy(reporter = new inox.DefaultReporter(Set(DebugSectionEquivChk)))
           given inox.Context = ctx
           val report = Await.result(component.run(extraction.pipeline).apply(ids, programSymbols2), Duration.Inf)
-          val got = extractResults(conf.candidates, report)
-          got shouldEqual conf.results
-        }
+          // What a calibration run records: the verification conditions of all the rounds
+          val checked = new VerificationReport(report.checked, ids.toSet, ExtractionSummary.NoSummary)
+          (ctx.options, Some(checked), extractResults(conf.candidates, report))
+        } { got => got shouldEqual conf.results } }
       }
     }
   }
@@ -120,17 +132,17 @@ object EquivChkSuite extends ConfigurableTests {
 
   override def parseTestConf(f: File): TestConf = {
     val json = JsonUtils.parseFile(f)
-    val jsonObj = json.asObject.getOrCry("Expected top-level json to be an object")
+    val jsonObj = json.objOpt.getOrCry("Expected top-level json to be an object")
     val models = jsonObj.getStringArrayOrCry("models")
     val candidates = jsonObj.getStringArrayOrCry("comparefuns")
     val tests = if (jsonObj.contains("tests")) jsonObj.getStringArrayOrCry("tests") else Seq.empty
-    val norm = jsonObj("norm").map(_.asString.getOrCry("Expected 'norm' to be a string"))
-    val n = jsonObj("n").map(_.asNumber.getOrCry("Expected 'n' to be an int").toInt.getOrCry("'n' is too large"))
-    val initScore = jsonObj("init-score").map(_.asNumber.getOrCry("Expected 'init-score' to be an int").toInt.getOrCry("'init-score' is too large"))
-    val maxPerm = jsonObj("max-perm").map(_.asNumber.getOrCry("Expected 'max-perm' to be an int").toInt.getOrCry("'max-perm' is too large"))
-    val timeout = jsonObj("timeout").map(_.asNumber.getOrCry("Expected 'timeout' to be an double").toDouble)
-    val unrollBound = jsonObj("unroll-bound").map(_.asNumber.getOrCry("Expected 'unroll-bound' to be an int").toInt.getOrCry("'unroll-bound' is too large"))
-    val z3Rlimit = jsonObj("z3-rlimit").map(_.asNumber.getOrCry("Expected 'z3-rlimit' to be an int").toInt.getOrCry("'z3-rlimit' is too large"))
+    val norm = jsonObj.get("norm").map(_.strOpt.getOrCry("Expected 'norm' to be a string"))
+    val n = jsonObj.get("n").map(_.numOpt.getOrCry("Expected 'n' to be an int").toIntOrCry("'n' is too large"))
+    val initScore = jsonObj.get("init-score").map(_.numOpt.getOrCry("Expected 'init-score' to be an int").toIntOrCry("'init-score' is too large"))
+    val maxPerm = jsonObj.get("max-perm").map(_.numOpt.getOrCry("Expected 'max-perm' to be an int").toIntOrCry("'max-perm' is too large"))
+    val timeout = jsonObj.get("timeout").map(_.numOpt.getOrCry("Expected 'timeout' to be an double"))
+    val unrollBound = jsonObj.get("unroll-bound").map(_.numOpt.getOrCry("Expected 'unroll-bound' to be an int").toIntOrCry("'unroll-bound' is too large"))
+    val z3Rlimit = jsonObj.get("z3-rlimit").map(_.numOpt.getOrCry("Expected 'z3-rlimit' to be an int").toIntOrCry("'z3-rlimit' is too large"))
     assert(models.nonEmpty, "At least one model must be specified")
     assert(candidates.nonEmpty, "At least one candidate must be specified")
     val res = parseExpectedOutcome(jsonObj.getObjectOrCry("outcome"))
@@ -138,12 +150,12 @@ object EquivChkSuite extends ConfigurableTests {
   }
 
   private def parseExpectedOutcome(jsonObj: JsonObject): Results = {
-    val equivObj = jsonObj("equivalent").getOrCry("Expected 'equivalent' field")
-      .asArray.getOrCry("Expected 'equivalent' to be an array")
+    val equivObj = jsonObj.get("equivalent").getOrCry("Expected 'equivalent' field")
+      .arrOpt.getOrCry("Expected 'equivalent' to be an array").toSeq
     val equiv = equivObj.map { elem =>
-      val elemObj = elem.asObject.getOrCry("Expected elements in 'equivalent' to be objects")
-      val model = elemObj("model").getOrCry("Expected a 'model' field in 'equivalent'")
-        .asString.getOrCry("Expected 'model' to be a string")
+      val elemObj = elem.objOpt.getOrCry("Expected elements in 'equivalent' to be objects")
+      val model = elemObj.get("model").getOrCry("Expected a 'model' field in 'equivalent'")
+        .strOpt.getOrCry("Expected 'model' to be a string")
       val fns = elemObj.getStringArrayOrCry("functions").toSet
       model -> fns
     }.toMap

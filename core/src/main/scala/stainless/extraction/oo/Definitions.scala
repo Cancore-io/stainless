@@ -4,6 +4,9 @@ package stainless
 package extraction
 package oo
 
+import inox.collections.*
+
+
 import scala.reflect._
 import scala.collection.mutable.{Map => MutableMap}
 
@@ -24,7 +27,7 @@ trait Definitions extends innerfuns.Trees { self: Trees =>
 
     def ancestors(using s: Symbols): Seq[TypedClassDef] = {
       val allAncestors = parents.flatMap(_.lookupClass).flatMap(tcd => tcd +: tcd.ancestors)
-      val typedMap = allAncestors.groupBy(_.cd).map { case (cd, tcds) =>
+      val typedMap = allAncestors.orderedGroupBy(_.cd).map { case (cd, tcds) =>
         val tps = cd.typeArgs.zipWithIndex.map { case (tp, i) =>
           val insts @ (head +: tail) = tcds.map(_.tps(i)): @unchecked
           if (tp.isCovariant) s.greatestLowerBound(insts)
@@ -38,16 +41,20 @@ trait Definitions extends innerfuns.Trees { self: Trees =>
       allAncestors.map(_.cd).distinct.map(typedMap)
     }
 
-    def children(using s: Symbols): Seq[ClassDef] =
-      s.classes.values.filter(_.parents.exists(_.id == id)).toSeq
+    /** The linearization of this class, in which Scala looks for the implementation of its members:
+      * for `C extends P1 with ... with Pn`, `C` followed by the linearizations of `Pn`, ..., `P1`,
+      * where only the last occurrence of each class is kept. */
+    def linearization(using s: Symbols): Seq[ClassDef] =
+      this +: parents.flatMap(ct => s.lookupClass(ct.id)).foldLeft(Seq.empty[ClassDef]) { (acc, p) =>
+        val l = p.linearization
+        l.filterNot(c => acc.exists(_.id == c.id)) ++ acc
+      }
 
-    def descendants(using s: Symbols): Seq[ClassDef] =
-      children.flatMap(cd => cd +: cd.descendants).distinct
+    def children(using s: Symbols): Seq[ClassDef] = s.childrenOf(id)
 
-    def typeMembers(using s: Symbols): Seq[SymbolIdentifier] =
-      s.typeDefs.values
-        .filter(_.flags contains IsTypeMemberOf(id))
-        .map(_.id.asInstanceOf[SymbolIdentifier]).toSeq
+    def descendants(using s: Symbols): Seq[ClassDef] = s.descendantsOf(id)
+
+    def typeMembers(using s: Symbols): Seq[SymbolIdentifier] = s.typeMembersOf(id)
 
     def typeArgs = tparams map (_.tp)
 
@@ -69,7 +76,7 @@ trait Definitions extends innerfuns.Trees { self: Trees =>
     @inline def id: Identifier = cd.id
 
     @inline def tpSubst: Map[TypeParameter, Type] = _tpSubst.get
-    private val _tpSubst = inox.utils.Lazy((cd.typeArgs zip tps).filter(p => p._1 != p._2).toMap)
+    private val _tpSubst = inox.utils.Lazy((cd.typeArgs zip tps).filter(p => p._1 != p._2).toOrderedMap)
 
     @inline def parents: Seq[TypedClassDef] = _parents.get
     private val _parents = inox.utils.Lazy(cd.parents.flatMap {
@@ -85,8 +92,8 @@ trait Definitions extends innerfuns.Trees { self: Trees =>
     private val _children = inox.utils.Lazy(cd.children.flatMap { cd =>
       val pct = cd.parents.find(_.id == id).get
       symbols.unify(pct, ClassType(id, tps), cd.typeArgs ++ tps.flatMap(typeOps.typeParamsOf)).map { tpSubst =>
-        val bound = tpSubst.map(_._1).toSet
-        val fullSubst = tpSubst.toMap ++ cd.typeArgs.filterNot(bound).map(tp => tp -> tp.bounds)
+        val bound = tpSubst.map(_._1).toOrderedSet
+        val fullSubst = tpSubst.toOrderedMap ++ cd.typeArgs.filterNot(bound).map(tp => tp -> tp.bounds)
         typeOps.instantiateType(ClassType(cd.id, cd.typeArgs), fullSubst).asInstanceOf[ClassType].tcd
       }
     })
@@ -155,7 +162,7 @@ trait Definitions extends innerfuns.Trees { self: Trees =>
 
     def bounds(using Symbols): TypeBounds = {
       val tpSubst = td.tparams.map(_.tp) zip tps
-      typeOps.instantiateType(td.bounds, tpSubst.toMap) match {
+      typeOps.instantiateType(td.bounds, tpSubst.toOrderedMap) match {
         case tb: TypeBounds => tb
         case _ => sys.error("cannot happen")
       }
@@ -167,7 +174,7 @@ trait Definitions extends innerfuns.Trees { self: Trees =>
     def resolve(using Symbols): Type = {
       require(!isAbstract)
       val tpSubst = td.tparams.map(_.tp) zip tps
-      typeOps.instantiateType(td.rhs, tpSubst.toMap)
+      typeOps.instantiateType(td.rhs, tpSubst.toOrderedMap)
     }
   }
 
@@ -195,7 +202,35 @@ trait Definitions extends innerfuns.Trees { self: Trees =>
     val classes: Map[Identifier, ClassDef]
     val typeDefs: Map[Identifier, TypeDef]
 
-    private val typedClassCache: MutableMap[(Identifier, Seq[Type]), Option[TypedClassDef]] = MutableMap.empty
+    // The children of each class, in the order of their identifiers, see `ClassDef.children`
+    private lazy val childrenMap: Map[Identifier, Seq[ClassDef]] =
+      classes.values.toSeq.sortBy(_.id)
+        .flatMap(cd => cd.parents.map(_.id).distinct.map(_ -> cd))
+        .orderedGroupMap(_._1)(_._2)
+
+    private[oo] def childrenOf(id: Identifier): Seq[ClassDef] = childrenMap.getOrElse(id, Seq.empty)
+
+    // The type members of each class, in the order of `typeDefs`, see `ClassDef.typeMembers`
+    private lazy val typeMembersMap: Map[Identifier, Seq[SymbolIdentifier]] =
+      typeDefs.values.toSeq
+        .flatMap(td => td.flags.collect { case IsTypeMemberOf(id) => id -> td.id.asInstanceOf[SymbolIdentifier] })
+        .orderedGroupMap(_._1)(_._2)
+
+    private[oo] def typeMembersOf(id: Identifier): Seq[SymbolIdentifier] = typeMembersMap.getOrElse(id, Seq.empty)
+
+    private val descendantsCache = ConcurrentLookupMap.empty[Identifier, Seq[ClassDef]]
+
+    private[oo] def descendantsOf(id: Identifier): Seq[ClassDef] =
+      descendantsCache.getOrElseUpdate(id, childrenOf(id).flatMap(cd => cd +: descendantsOf(cd.id)).distinct)
+
+    // The frontend and the extraction caches ask for the dependencies of every function, which would
+    // otherwise recompute a transitive closure each time
+    private val dependenciesCache = ConcurrentLookupMap.empty[Identifier, Set[Identifier]]
+
+    override def dependencies(from: Identifier): Set[Identifier] =
+      dependenciesCache.getOrElseUpdate(from, super.dependencies(from))
+
+    private val typedClassCache = ConcurrentLookupMap.empty[(Identifier, Seq[Type]), Option[TypedClassDef]]
     def lookupClass(id: Identifier): Option[ClassDef] = classes.get(id)
     def lookupClass(id: Identifier, tps: Seq[Type]): Option[TypedClassDef] = {
       typedClassCache.getOrElse(id -> tps, {
@@ -210,7 +245,7 @@ trait Definitions extends innerfuns.Trees { self: Trees =>
     def getClass(id: Identifier, tps: Seq[Type]): TypedClassDef =
       lookupClass(id, tps).getOrElse(throw ClassLookupException(id))
 
-    private val appliedTypeDefCache: MutableMap[(Identifier, Seq[Type]), Option[AppliedTypeDef]] = MutableMap.empty
+    private val appliedTypeDefCache = ConcurrentLookupMap.empty[(Identifier, Seq[Type]), Option[AppliedTypeDef]]
 
     def lookupTypeDef(id: Identifier): Option[TypeDef] = typeDefs.get(id)
     def lookupTypeDef(id: Identifier, tps: Seq[Type]): Option[AppliedTypeDef] = {
@@ -271,7 +306,7 @@ trait Definitions extends innerfuns.Trees { self: Trees =>
         )
       }
 
-      cd.fields.groupBy(_.id).find(_._2.size > 1).foreach { case (id, vds) =>
+      cd.fields.orderedGroupBy(_.id).find(_._2.size > 1).foreach { case (id, vds) =>
         throw NotWellFormedException(cd,
           Some(s"there are at least two fields with the same id ($id) in ${cd.id} (${vds.mkString(",")}).")
         )
@@ -323,7 +358,23 @@ trait Definitions extends innerfuns.Trees { self: Trees =>
   /** A concrete class that may be extended (see [[xlang.ConcreteParents]]). */
   case object IsExtensible extends Flag("extensible", Seq.empty)
   case object IsSealed extends Flag("sealed", Seq.empty)
+  /** An abstract class that [[methods.Sealing]] sealed by adding a subclass for the subclasses unknown to the
+   *  program, as its subclasses aren't all known. */
+  case object IsOpen extends Flag("open", Seq.empty)
+  /** The subclass that [[methods.Sealing]] adds to an open class for its unknown subclasses, when it has no
+   *  state but its `__x` field: its values are identified by `__x`, so that [[TypeEncoding]] can let an unknown
+   *  object extend several open classes. */
+  case object IsPlaceholder extends Flag("placeholder", Seq.empty)
   case object IsCaseObject extends Flag("caseObject", Seq.empty)
+
+  /** A concrete class that is neither a case class, an object nor a value class: on the JVM, its values are
+    * compared by reference, which Stainless does not model. See [[methods.EqualityCheck]]. */
+  case object IsPlainClass extends Flag("plainClass", Seq.empty)
+
+  /** A class that overrides `equals`, which the JVM calls for `==`, while Stainless compares values structurally.
+    * The frontend sets it, as the method may not be part of the program when it is not called. See
+    * [[methods.EqualityCheck]]. */
+  case object OverridesEquals extends Flag("overridesEquals", Seq.empty)
   case class Bounds(lo: Type, hi: Type) extends Flag("bounds", Seq(lo, hi))
   case class Variance(variance: Boolean) extends Flag("variance", Seq.empty)
   case class IsTypeMemberOf(id: Identifier) extends Flag("typeMember", Seq(id))

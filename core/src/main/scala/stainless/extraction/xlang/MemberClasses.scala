@@ -4,6 +4,9 @@ package stainless
 package extraction
 package xlang
 
+import inox.collections.*
+
+
 import stainless.ast.{Symbol, SymbolIdentifier}
 import scala.collection.mutable.{Map => MutableMap}
 
@@ -37,7 +40,11 @@ import scala.collection.mutable.{Map => MutableMap}
  *    patterns on `p.C` (as emitted by the frontend for `case _: p.C`, but not for `isInstanceOf[p.C]`,
  *    which doesn't test the outer instance in Scala),
  *  - replaces a field type `p.C` where `p` refers to `this` with `C`, and constrains the field in
- *    the class invariant instead (or drops the constraint when nested, as in `List[p.C]`).
+ *    the class invariant instead,
+ *  - refers to the outer field in the nested field types `p.C` where `p` refers to `O.this`, as in
+ *    `List[O.this.C]`, which becomes `List[{ x: C | x.outer eq $outer }]` (field types may refer to
+ *    the previous fields, and the type checker allows the outer accessors in them, since they only
+ *    inspect their arguments, see `TypeChecker.checkADTRefinementRecursion`).
  *
  *  The example becomes
  *
@@ -62,6 +69,11 @@ import scala.collection.mutable.{Map => MutableMap}
  *  it: in `trait IntLang extends Lang[BigInt] { case class Neg(e: Expr) extends Expr }`, `Neg` extends `Expr[BigInt]`.
  *  Its outer tests use an outer accessor with type `Any` (see `hasGenericOuter`).
  *
+ *  Objects defined in the body of a class are member classes without fields, with the [[IsObject]] flag. Each
+ *  reference `p.O` to such an object is a construction `new p.O()`: as instances of objects have no identity (see
+ *  [[OuterIdentities]]), all of them are equal to each other when their outer instances are the same, so that `p.O`
+ *  denotes a single instance for each `p`, as in Scala.
+ *
  *  The reference equalities `eq` are lowered by [[OuterIdentities]].
  */
 class MemberClasses(override val s: Trees)(override val t: s.type)
@@ -71,11 +83,11 @@ class MemberClasses(override val s: Trees)(override val t: s.type)
   override def invalidate(id: Identifier): Unit = ()
 
   // The binder is the same for all types `p.C`, so that types with the same path are equal
-  private val binders = MutableMap[Identifier, Identifier]()
-  private val outerFields = MutableMap[Identifier, Identifier]()
-  private val outerAccessors = MutableMap[Identifier, Identifier]()
-  private val outerAccessorSymbols = MutableMap[Identifier, Symbol]()
-  private val outerRefAccessors = MutableMap[Identifier, Identifier]()
+  private val binders = MutableOrderedMap[Identifier, Identifier]()
+  private val outerFields = MutableOrderedMap[Identifier, Identifier]()
+  private val outerAccessors = MutableOrderedMap[Identifier, Identifier]()
+  private val outerAccessorSymbols = MutableOrderedMap[Identifier, Symbol]()
+  private val outerRefAccessors = MutableOrderedMap[Identifier, Identifier]()
   private lazy val invSymbol = Symbol("inv")
 
   private def fullName(id: Identifier): String = id match {
@@ -172,6 +184,52 @@ class MemberClasses(override val s: Trees)(override val t: s.type)
 
     def mentionsThis(e: Expr): Boolean = exprOps.exists { case _: This => true case _ => false } (e)
 
+    def outerFieldOf(cd: ClassDef): Option[ValDef] =
+      if (!isMember(cd.id) || isAbstract(cd.id)) None
+      else Some(ValDef(outerFieldId(cd.id), outerType(cd.id).copiedFrom(cd)).copiedFrom(cd))
+
+    /** The type of the field `vd` of `cd` where `O.this` refers to the outer field instead, if `vd` only refers
+      * to `this` through its previous fields: the field types of a class may refer to its previous fields.
+      */
+    def dependentFieldType(cd: ClassDef, vd: ValDef): Option[Type] = {
+      val outer = outerFieldOf(cd)
+      val previous = (outer.toSeq ++ cd.fields.takeWhile(_.id != vd.id)).map(_.id).toOrderedSet
+      val ct = ClassType(cd.id, cd.typeArgs).copiedFrom(cd)
+      val classes = enclosing(cd.id)
+      var ok = true
+      def outerIndex(tct: ClassType): Int =
+        if (outer.isEmpty || derivesFrom(cd.id, tct.id)) -1
+        else classes.indexWhere(c => derivesFrom(c, tct.id) || derivesFrom(thisType(c).id, tct.id))
+      def path(e: Expr): Expr = {
+        // The selections of previous fields are kept as is
+        val kept = MutableOrderedMap[Variable, Expr]()
+        val e1 = exprOps.preMap {
+          case cs @ ClassSelector(This(tct), fid) if tct.id == cd.id && previous(fid) =>
+            val v = Variable.fresh("field", cs.getType).copiedFrom(cs)
+            kept(v) = cs
+            Some(v)
+          case _ => None
+        } (e)
+        if (exprOps.exists { case This(tct) => outerIndex(tct) < 1 case _ => false } (e1)) ok = false
+        val e2 = exprOps.preMap {
+          case This(tct) if outerIndex(tct) >= 1 =>
+            var res: Expr = ClassSelector(This(ct).copiedFrom(e), outer.get.id).copiedFrom(e)
+            for (i <- 1 until outerIndex(tct)) {
+              val (o, tpe) = selectOuter(res, classes(i))
+              res = if (tpe == thisType(classes(i + 1))) o else AsInstanceOf(o, thisType(classes(i + 1))).copiedFrom(o)
+            }
+            Some(res)
+          case _ => None
+        } (e1)
+        exprOps.replace(kept.toOrderedMap.map { case (v, cs) => (v: Expr) -> cs }, e2)
+      }
+      val res = typeOps.postMap {
+        case PathType(p, pct) if mentionsThis(p) => Some(PathType(path(p), pct).copiedFrom(vd))
+        case _ => None
+      } (vd.tpe)
+      if (ok) Some(res) else None
+    }
+
     /** Fields of type `p.C` where `p` refers to `this` (or `O.this`) are constrained by the class invariant. */
     val fieldInvariants: Map[Identifier, Seq[Expr]] = symbols.classes.values.map { cd =>
       val ct = ClassType(cd.id, cd.typeArgs).copiedFrom(cd)
@@ -179,10 +237,20 @@ class MemberClasses(override val s: Trees)(override val t: s.type)
         vd.tpe match {
           case pt @ PathType(path, _) if mentionsThis(path) =>
             Some(IsInstanceOf(ClassSelector(This(ct).copiedFrom(vd), vd.id).copiedFrom(vd), pt).copiedFrom(vd))
+          // The VCs of the refined field types are those of the class invariant (see `TypeChecker.wellFormedADT`)
+          case tpe if typeOps.exists { case PathType(p, _) => mentionsThis(p) case _ => false } (tpe) =>
+            Some(BooleanLiteral(true).copiedFrom(vd))
           case _ => None
         }
       }
-    }.filter(_._2.nonEmpty).toMap
+    }.filter(_._2.nonEmpty).toOrderedMap
+
+    def freshenRefinements(tpe: Type): Type = typeOps.postMap {
+      case rt @ RefinementType(vd, pred) =>
+        val nvd = vd.freshen
+        Some(RefinementType(nvd, exprOps.replaceFromSymbols(OrderedMap(vd -> nvd.toVariable), pred)).copiedFrom(rt))
+      case _ => None
+    } (tpe)
 
     def stripThisPaths(tpe: Type): Type = typeOps.postMap {
       case PathType(path, ct) if mentionsThis(path) => Some(ct)
@@ -213,7 +281,7 @@ class MemberClasses(override val s: Trees)(override val t: s.type)
       /** The type arguments of the classes enclosing `cls` and its ancestors, as seen within `cls`. */
       private lazy val contextSubst: Map[TypeParameter, Type] = cls match {
         case Some(id) => ancestorsTypeSubst(ClassType(id, symbols.getClass(id).typeArgs), enclosingTypeSubst(id))
-        case None => Map.empty
+        case None => OrderedMap.empty
       }
 
       /** The class type `ct`, with the type arguments of its enclosing classes, given by the outer instance `path`
@@ -226,7 +294,7 @@ class MemberClasses(override val s: Trees)(override val t: s.type)
 
       /** The type of the outer instance of an instance of the (lifted) class type `ct`, a member class. */
       private def outerTypeOf(ct: ClassType): Type =
-        typeOps.instantiateType(transform(outerType(ct.id)), (liftedTypeParams(ct.id).map(_.tp) zip ct.tps).toMap)
+        typeOps.instantiateType(transform(outerType(ct.id)), (liftedTypeParams(ct.id).map(_.tp) zip ct.tps).toOrderedMap)
 
       override def transform(tpe: Type): Type = tpe match {
         case PathType(path, ct) =>
@@ -331,7 +399,7 @@ class MemberClasses(override val s: Trees)(override val t: s.type)
     val (invariants, newInvariants) = {
       val existing = symbols.functions.values.filter(_.flags contains IsInvariant).flatMap { fd =>
         ownerClass(fd.flags).filter(fieldInvariants.contains).map(_ -> fd)
-      }.toMap
+      }.toOrderedMap
       // Invariants override each other, and share the same symbol
       val sym = symbols.functions.values.find(_.flags contains IsInvariant).map(_.id).collect {
         case sid: SymbolIdentifier => sid.symbol
@@ -350,18 +418,29 @@ class MemberClasses(override val s: Trees)(override val t: s.type)
       }
       (updated.toSeq, added.toSeq)
     }
-    val invariantIds = invariants.map(_.id).toSet
+    val invariantIds = invariants.map(_.id).toOrderedSet
 
     val functions = (symbols.functions.values.filterNot(fd => invariantIds(fd.id)) ++ invariants ++ newInvariants ++ accessors ++ outerRefs).map { fd =>
       new Transformer(ownerClass(fd.flags)).transform(fd)
     }
 
     val classes = symbols.classes.values.map { cd =>
-      val fields = cd.fields.map(vd => vd.copy(tpe = stripThisPaths(vd.tpe)).copiedFrom(vd))
-      val outerField =
-        if (!isMember(cd.id) || isAbstract(cd.id)) None
-        else Some(ValDef(outerFieldId(cd.id), outerType(cd.id).copiedFrom(cd)).copiedFrom(cd))
-      new Transformer(Some(cd.id)).transform(cd.copy(tparams = liftedTypeParams(cd.id), fields = outerField.toSeq ++ fields).copiedFrom(cd))
+      val fields = cd.fields.map { vd =>
+        // A field type `p.C` is constrained by the class invariant instead, which is cheaper to unroll
+        val tpe = if (vd.tpe.isInstanceOf[PathType]) None else dependentFieldType(cd, vd)
+        vd.copy(tpe = tpe.getOrElse(stripThisPaths(vd.tpe))).copiedFrom(vd)
+      }
+      val outerField = outerFieldOf(cd)
+      // Member objects get a field for their outer instance, so they are no longer case objects without fields.
+      // They keep a `@memberObject` annotation, as they are constructed at each access (see `methods.StoredFields`)
+      val flags =
+        if (!isMember(cd.id)) cd.flags
+        else if (cd.flags contains IsObject) cd.flags.filterNot(_ == IsCaseObject) :+ Annotation("memberObject", Seq.empty)
+        else cd.flags
+      val tcd = new Transformer(Some(cd.id)).transform(cd.copy(tparams = liftedTypeParams(cd.id), fields = outerField.toSeq ++ fields, flags = flags).copiedFrom(cd))
+      // The refinements of field types get their own binders: substitutions in the unrolling of the field types
+      // don't avoid capture within the types of variables, which share the binders of `p.C` types
+      tcd.copy(fields = tcd.fields.map(vd => vd.copy(tpe = freshenRefinements(vd.tpe)).copiedFrom(vd))).copiedFrom(tcd)
     }
 
     val typeDefs = symbols.typeDefs.values.map(td => new Transformer(ownerClass(td.flags)).transform(td))

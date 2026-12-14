@@ -4,6 +4,9 @@ package stainless
 package extraction
 package oo
 
+import inox.collections.*
+
+
 class TypeEncoding(override val s: Trees, override val t: Trees)
                   (using override val context: inox.Context)
   extends ExtractionPipeline
@@ -65,6 +68,13 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
   private val adt: Identifier => Identifier = new CachedID[Identifier](_.freshen)
   private val adtValue: Identifier => Identifier = new CachedID[Identifier](_ => FreshIdentifier("value"))
 
+  // The sorts of class hierarchies (see `TransformerContext.hierarchyOf`), by the root of the hierarchy, and the
+  // constructors of `Object` that box their values
+  private val hierarchyID = new CachedID[Identifier](_.freshen)
+  private val hierarchyBox = new CachedID[Identifier](_.freshen)
+  private val hierarchyValue = new CachedID[Identifier](_ => FreshIdentifier("value"))
+  private def hierarchy(root: Identifier, tps: Seq[t.Type] = Seq()) = T(hierarchyID(root))(tps*)
+
   // Boxing of the values of type parameters that are not encoded, see `wrap` and `unwrap`
   private val boxID = FreshIdentifier("box")
   private val unboxID = FreshIdentifier("unbox")
@@ -83,7 +93,7 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
    * ==================================== */
 
   private def isObject(tpe: s.Type)(using scope: Scope): Boolean = tpe match {
-    case _: s.ClassType => true
+    case ct: s.ClassType => scope.context.hierarchyOf(ct.id).isEmpty
     case s.NothingType() | s.AnyType() => true
     case s.UnknownType(_) => true
     case s.TypeBounds(_, _, _) => true
@@ -94,10 +104,114 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
 
   private def isSimple(tpe: s.Type)(using Scope): Boolean = !s.typeOps.exists(isObject)(tpe)
 
+  /** The root of the hierarchy whose sort encodes the values of `tpe`, if any. */
+  private def hierarchyOf(tpe: s.Type)(using scope: Scope): Option[Identifier] = tpe match {
+    case ct: s.ClassType => scope.context.hierarchyOf(ct.id)
+    case s.RefinementType(vd, _) => hierarchyOf(vd.tpe)
+    case ta: s.TypeApply if !ta.isAbstract(using scope.symbols) => hierarchyOf(ta.resolve(using scope.symbols))
+    case _ => None
+  }
+
+  /** The root of the hierarchy whose sort encodes the values of `tpe`, when that sort keeps the type parameters
+   *  of its root (see `TransformerContext.isParametric`). */
+  private def parametricHierarchyOf(tpe: s.Type)(using scope: Scope): Option[Identifier] =
+    hierarchyOf(tpe).filter(scope.context.isParametric)
+
+  /** The type arguments of `tpe`, a type of a class of a parametric hierarchy, which are those of its root. */
+  private def classArgs(tpe: s.Type)(using scope: Scope): Seq[s.Type] = tpe match {
+    case s.ClassType(_, tps) => tps
+    case s.RefinementType(vd, _) => classArgs(vd.tpe)
+    case ta: s.TypeApply if !ta.isAbstract(using scope.symbols) => classArgs(ta.resolve(using scope.symbols))
+    case _ => throw inox.FatalError(s"Unexpected type of a parametric hierarchy: $tpe")
+  }
+
+  /** The type arguments of the sort of a parametric hierarchy for the class type arguments `tps`. They have no
+   *  refinements, so that the same values have the same types whatever the type tests of their arguments. */
+  private def hierarchyArgs(tps: Seq[s.Type])(using scope: Scope): Seq[t.Type] =
+    tps.map(tp => stripRefinements(scope.transform(tp)))
+
+  /** The type of the values of hierarchy `root` that are instances of class type arguments `tps`. */
+  private def hierarchyType(root: Identifier, tps: Seq[s.Type])(using scope: Scope): t.Type =
+    if (scope.context.isParametric(root)) hierarchy(root, hierarchyArgs(tps)) else hierarchy(root)
+
+  /** The type arguments of the sort of hierarchy `root` for the values of type `tpe`. */
+  private def sortArgs(root: Identifier, tpe: s.Type)(using scope: Scope): Seq[t.Type] =
+    if (scope.context.isParametric(root)) hierarchyArgs(classArgs(tpe)) else Seq()
+
+  /** The type arguments of the erased view of a parametric hierarchy, whose values are those that `Object` boxes. */
+  private def anyArgs(tps: Seq[s.Type]): Seq[s.Type] = tps.map(tp => s.AnyType().copiedFrom(tp))
+
+  /** The type arguments of the sort of hierarchy `root` for its values that `Object` boxes. */
+  private def boxedArgs(root: Identifier)(using context: TransformerContext): Seq[t.Type] =
+    if (context.isParametric(root)) context.symbols.getClass(root).typeArgs.map(_ => ref) else Seq()
+
 
   private def simplify(lambda: t.Lambda): t.Expr = lambda match {
     case t.Lambda(Seq(vd), t.Application(f: t.Variable, Seq(v: t.Variable))) if vd.toVariable == v => f
     case _ => lambda
+  }
+
+  /* The subclasses of open classes that the program doesn't know (see `methods.Sealing`) are unknown objects:
+   * `Open` in `Object`, and `Ext` in the sort of a hierarchy. The same unknown object may extend several open
+   * classes, even of different hierarchies, as it tells by a field for each placeholder (the subclasses that
+   * `Sealing` adds, flagged `IsPlaceholder`) whether it is one of its members, which it keeps when it moves
+   * from a sort to another. (An uninterpreted membership function of its number would do, but Inox would then
+   * see the type tests that call it quantify, see `inox.ast.Definitions.ensureStratifiedInvariant`.) */
+  private val hierarchyExt = new CachedID[Identifier](id => FreshIdentifier(id.name + "Ext"))
+  private val hierarchyExtValue = new CachedID[Identifier](_ => FreshIdentifier("id"))
+  private val hierarchyInvID = new CachedID[Identifier](id => FreshIdentifier(id.name + "Inv"))
+  private val hierarchyKnownID = new CachedID[Identifier](id => FreshIdentifier("is" + id.name + "Known"))
+  // The membership field of placeholder `_2` in the unknown objects of the sort of hierarchy `_1` (or `Object`)
+  private val memberField = new CachedID[(Identifier, Identifier)](p => FreshIdentifier("is" + p._2.name))
+
+  private def isPlaceholder(id: Identifier)(using symbols: s.Symbols): Boolean =
+    symbols.getClass(id).flags contains s.IsPlaceholder
+
+  /** The constructor, number field and type of the unknown objects of hierarchy `root` (at type arguments `tps`
+   *  when its sort keeps the type parameters of its root, see `TransformerContext.isParametric`), or of `Object`. */
+  private def unknowns(root: Option[Identifier], tps: Seq[t.Type] = Seq()): (Identifier, Identifier, t.Type) = root match {
+    case Some(root) => (hierarchyExt(root), hierarchyExtValue(root), hierarchy(root, tps))
+    case None => (open, openValue, ref)
+  }
+
+  /** The fields of the unknown objects of hierarchy `root`, or of `Object`. */
+  private def unknownFields(root: Option[Identifier])(using context: TransformerContext): Seq[t.ValDef] =
+    t.ValDef(unknowns(root)._2, t.IntegerType()) +:
+      context.placeholders.map(cd => t.ValDef(memberField(root.getOrElse(open) -> cd.id), t.BooleanType()))
+
+  private def selectField(e: t.Expr, tpe: t.Type, id: Identifier): t.Expr = e match {
+    case v: t.Variable => t.Annotated(e.getField(id).copiedFrom(e), Seq(DropVCs)).copiedFrom(e)
+    case _ => let(("x" :: tpe.copiedFrom(e)).copiedFrom(e), e) { x =>
+      t.Annotated(x.getField(id).copiedFrom(e), Seq(DropVCs)).copiedFrom(e)
+    }.copiedFrom(e)
+  }
+
+  /** The unknown object `e` of the sort of `from` (a hierarchy at type arguments `fromTps`, or `Object`), as one
+   *  of the sort of `to` (at type arguments `toTps`). Unknown objects are members of their placeholders at any
+   *  type arguments, as their fields don't depend on them. */
+  private def moveUnknown(e: t.Expr, from: Option[Identifier], to: Option[Identifier],
+                          fromTps: Seq[t.Type] = Seq(), toTps: Seq[t.Type] = Seq())
+                         (using context: TransformerContext): t.Expr = {
+    val tpe = unknowns(from, fromTps)._3
+    let(("x" :: tpe.copiedFrom(e)).copiedFrom(e), e) { x =>
+      t.ADT(unknowns(to)._1, toTps, unknownFields(from).map(vd => selectField(x, tpe, vd.id))).copiedFrom(e)
+    }
+  }
+
+  /** Whether `e`, a value of the sort of placeholder `id`, is an unknown object that is a member of `id`. */
+  private def placeholderTest(e: t.Expr, id: Identifier, tps: Seq[t.Type] = Seq())
+                             (using context: TransformerContext): t.Expr = {
+    val root = context.hierarchyOf(id)
+    val (cons, _, tpe) = unknowns(root, tps)
+    (e `is` cons).copiedFrom(e) && selectField(e, tpe, memberField(root.getOrElse(open) -> id))
+  }
+
+  /** The number of `e`, a member of placeholder `id`, which is its only field `__x`. */
+  private def placeholderSelect(e: t.Expr, id: Identifier, field: Identifier, tps: Seq[t.Type] = Seq())
+                               (using context: TransformerContext): t.Expr = {
+    assert(context.symbols.getClass(id).fields.map(_.id) == Seq(field))
+    val (_, number, tpe) = unknowns(context.hierarchyOf(id), tps)
+    selectField(e, tpe, number)
   }
 
   /* ====================================
@@ -124,7 +238,21 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
 
   private def wrap(e: t.Expr, tpe: s.Type)(using scope: Scope): t.Expr = (tpe match {
     case s.AnyType() => e
-    case s.ClassType(id, tps) => e
+    case s.ClassType(id, tps) => scope.context.hierarchyOf(id) match {
+      // The values of parametric hierarchies are boxed at their erased view
+      case Some(root) if scope.context.isParametric(root) && !sameEncoding(tpe, s.ClassType(root, anyArgs(tps))) =>
+        wrap(convert(e, tpe, s.ClassType(root, anyArgs(tps)).copiedFrom(tpe)), s.ClassType(root, anyArgs(tps)).copiedFrom(tpe))
+      // Unknown objects keep their number in `Object`
+      case Some(root) if scope.context.mayBeUnknown(id) =>
+        val args = boxedArgs(root)(using scope.context)
+        let(("x" :: hierarchy(root, args)).copiedFrom(e), e) { x =>
+          t.IfExpr((x `is` hierarchyExt(root)).copiedFrom(e),
+            moveUnknown(x, Some(root), None, args)(using scope.context),
+            C(hierarchyBox(root))(x).copiedFrom(e)).copiedFrom(e)
+        }
+      case Some(root) => C(hierarchyBox(root))(e)
+      case None => e
+    }
     // Values of the type parameters of sort invariants are boxed into uninterpreted objects, see `Scope.empty`
     case tp: s.TypeParameter if scope.boxed(tp) && !scope.tparams.contains(tp) =>
       t.FunctionInvocation(boxID, Seq(scope.transform(tp)), Seq(e))
@@ -175,7 +303,7 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
     }
     FreshIdentifier(name + "Type")
   })
-  private val codeKeys = new java.util.concurrent.ConcurrentHashMap[Identifier, CodeKey]
+  private val codeKeys = ConcurrentLookupMap.empty[Identifier, CodeKey]
   private val codeField: ((Identifier, Int)) => Identifier = new CachedID[(Identifier, Int)]({ case (_, i) =>
     FreshIdentifier("arg" + i)
   })
@@ -197,13 +325,13 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
       }
     }
     tpes.foreach(collector.traverse)
-    val free = tpes.flatMap(s.typeOps.variablesOf).toSet
+    val free = tpes.flatMap(s.typeOps.variablesOf).toOrderedSet
     val fvs = vars.filter(free).toSeq
 
-    val tpSubst: Map[s.TypeParameter, s.Type] = tps.zipWithIndex.map { case (tp, i) => tp -> canonTypeParam(i) }.toMap
+    val tpSubst: Map[s.TypeParameter, s.Type] = tps.zipWithIndex.map { case (tp, i) => tp -> canonTypeParam(i) }.toOrderedMap
     val varSubst: Map[s.Variable, s.Variable] = fvs.zipWithIndex.map { case (v, i) =>
       v -> s.Variable(canonVar(i), s.typeOps.instantiateType(v.tpe, tpSubst), Seq())
-    }.toMap
+    }.toOrderedMap
     (tpes.map(tpe => s.typeOps.replaceFromSymbols(varSubst, s.typeOps.instantiateType(tpe, tpSubst))),
       tps.toSeq, fvs, fvs.map(varSubst))
   }
@@ -236,12 +364,12 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
 
   /** The constructor of the code `id`, and the case of `isOf` that interprets it. */
   private def codeDefinition(id: Identifier)(using context: TransformerContext): (t.ADTConstructor, t.MatchCase) = {
-    val CodeKey(tpe, nTps, vars) = codeKeys.get(id)
+    val CodeKey(tpe, nTps, vars) = codeKeys(id)
     val tpVds = (0 until nTps).map(i => t.ValDef(FreshIdentifier("T" + i), code))
     val scope = context.emptyScope.testing((0 until nTps).map(canonTypeParam) zip tpVds.map(_.toVariable))
     // The variables keep their identifiers, so that the test refers to the binders of the case
     val varVds = vars.map(v => t.ValDef(v.id, stripRefinements(scope.transform(v.tpe))))
-    val varMap = varVds.map(vd => vd.id -> vd.toVariable).toMap
+    val varMap = varVds.map(vd => vd.id -> vd.toVariable).toOrderedMap
     val test = t.exprOps.postMap {
       case v: t.Variable if varMap.contains(v.id) => Some(varMap(v.id))
       case _ => None
@@ -257,10 +385,10 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
   private def codeDefinitions(funs: Iterable[t.FunDef], sorts: Iterable[t.ADTSort])
                              (using context: TransformerContext): (t.ADTSort, t.FunDef) = {
     def codesIn(traverse: t.ConcreteStainlessSelfTreeTraverser => Unit): Set[Identifier] = {
-      var res = Set.empty[Identifier]
+      var res = OrderedSet.empty[Identifier]
       val traverser = new t.ConcreteStainlessSelfTreeTraverser {
         override def traverse(e: t.Expr): Unit = e match {
-          case t.ADT(id, _, _) if codeKeys.containsKey(id) => res += id; super.traverse(e)
+          case t.ADT(id, _, _) if codeKeys.contains(id) => res += id; super.traverse(e)
           case _ => super.traverse(e)
         }
       }
@@ -270,8 +398,8 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
 
     // `Any` always has a code, so that `Type` has a constructor
     val anyID = anyCode(using context.emptyScope) match { case t.ADT(id, _, _) => id case _ => sys.error("unreachable") }
-    var todo = Set(anyID) ++ funs.flatMap(fd => codesIn(_.traverse(fd))) ++ sorts.flatMap(sort => codesIn(_.traverse(sort)))
-    var definitions = Map.empty[Identifier, (t.ADTConstructor, t.MatchCase)]
+    var todo = OrderedSet(anyID) ++ funs.flatMap(fd => codesIn(_.traverse(fd))) ++ sorts.flatMap(sort => codesIn(_.traverse(sort)))
+    var definitions = OrderedMap.empty[Identifier, (t.ADTConstructor, t.MatchCase)]
     while (todo.nonEmpty) {
       val id = todo.head
       val definition = codeDefinition(id)
@@ -279,7 +407,9 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
       todo = todo.tail ++ (codesIn(_.traverse(definition._2.rhs)) -- definitions.keySet)
     }
 
-    val sorted = definitions.toSeq.sortBy(_._1.globalId).map(_._2)
+    // By name and type rather than by identifier, since the codes are created in the order in which
+    // functions are encoded, which depends on the order of the transformation of the program
+    val sorted = definitions.toSeq.sortBy { case (id, _) => (id.name, codeKeys.get(id).fold("null")(_.toString), id.globalId) }.map(_._2)
     val sort = new t.ADTSort(codeID, Seq(), sorted.map(_._1), Seq(t.Synthetic))
     val c = t.ValDef(isOfC, code)
     val isOf = new t.FunDef(isOfID, Seq(), Seq(t.ValDef(isOfX, ref), c), t.BooleanType(),
@@ -315,7 +445,20 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
 
   private def unwrap(e: t.Expr, tpe: s.Type)(using scope: Scope): t.Expr = (tpe match {
     case s.AnyType() => e
-    case s.ClassType(id, tps) => e
+    case s.ClassType(id, tps) => scope.context.hierarchyOf(id) match {
+      // The values of parametric hierarchies are boxed at their erased view
+      case Some(root) if scope.context.isParametric(root) && !sameEncoding(s.ClassType(root, anyArgs(tps)), tpe) =>
+        val erasedView = s.ClassType(root, anyArgs(tps)).copiedFrom(tpe)
+        convert(unwrap(e, erasedView), erasedView, tpe)
+      case Some(root) if scope.context.mayBeUnknown(id) =>
+        let(("x" :: ref).copiedFrom(e), e) { x =>
+          t.IfExpr((x `is` open).copiedFrom(e),
+            moveUnknown(x, None, Some(root), Seq(), boxedArgs(root)(using scope.context))(using scope.context),
+            getRefField(x, hierarchyValue(root))).copiedFrom(e)
+        }
+      case Some(root) => getRefField(e, hierarchyValue(root))
+      case None => e
+    }
     case tp: s.TypeParameter if scope.boxed(tp) && !scope.tparams.contains(tp) =>
       t.FunctionInvocation(unboxID, Seq(scope.transform(tp)), Seq(e))
     case tp: s.TypeParameter => e
@@ -349,7 +492,13 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
   private def sameEncoding(tpe: s.Type, expected: s.Type)(using scope: Scope): Boolean = {
     val t1 = tpe.getType(using scope.symbols)
     val t2 = expected.getType(using scope.symbols)
-    erasedBy(t1) == erasedBy(t2) || isObject(t1) && isObject(t2)
+    erasedBy(t1) == erasedBy(t2) || isObject(t1) && isObject(t2) || (hierarchyOf(t1) match {
+      // The values of parametric hierarchies have the same encoding when their sorts have the same arguments
+      case Some(root) if scope.context.isParametric(root) =>
+        hierarchyOf(t2) == Some(root) && hierarchyArgs(classArgs(t1)) == hierarchyArgs(classArgs(t2))
+      case Some(root) => hierarchyOf(t2) == Some(root)
+      case None => false
+    })
   }
 
   private def convert(e: t.Expr, tpe: s.Type, expected: s.Type)(using scope: Scope): t.Expr = {
@@ -381,6 +530,11 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
       case (_, s.RefinementType(vd, pred), t2) =>
         convert(e, vd.tpe, t2)
 
+      // The conversions of the type arguments of a parametric hierarchy are inlined in a specialized function,
+      // which can't use the conversions that generic sort functions pass (that a converting scope has)
+      case (_, t1, t2) if parametricHierarchyOf(t1).isDefined && hierarchyOf(t1) == hierarchyOf(t2) && scope.converters.isEmpty =>
+        hierarchyConversion(e, hierarchyOf(t1).get, classArgs(t1), classArgs(t2))
+
       case (_, s.ADTType(id1, tps1), s.ADTType(id2, tps2)) if id1 == id2 && scope.converters.isEmpty && scope.context.isRegular(id1) =>
         sortConversion(e, id1, tps1, tps2)
 
@@ -395,7 +549,7 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
       case (t.Lambda(params, body), s.FunctionType(from1, to1), s.FunctionType(from2, to2)) =>
         val newParams = (params zip from2) map { case (vd, tpe) => vd.copy(tpe = scope.transform(tpe)).copiedFrom(vd) }
         val unifiedParams = newParams zip (from1 zip from2) map { case (vd, (tp1, tp2)) => convert(vd.toVariable, tp2, tp1) }
-        val newBody = convert(t.exprOps.replaceFromSymbols((params.map(_.toVariable) zip unifiedParams).toMap, body), to1, to2)
+        val newBody = convert(t.exprOps.replaceFromSymbols((params.map(_.toVariable) zip unifiedParams).toOrderedMap, body), to1, to2)
         t.Lambda(newParams, newBody)
 
       case (_, s.FunctionType(from1, to1), s.FunctionType(from2, to2)) =>
@@ -517,8 +671,18 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
     case tp => None
   } (tp)
 
-  private def instanceOf(e: t.Expr, in: s.Type, tpe: s.Type)(using scope: Scope): t.Expr = {
-    ((dealias(in)(using scope.symbols), dealias(tpe)(using scope.symbols)) match {
+  private def instanceOf(e: t.Expr, in: s.Type, expected: s.Type)(using scope: Scope): t.Expr = {
+    // A value is an instance of a wildcard `? <: hi`, such as the type that a pattern `case x: Box[?]` binds,
+    // when it is an instance of `hi`: `Box[?]` is then tested as `Box[Any]`, by its constructor only. This
+    // doesn't hold of the arguments of functions and the keys of maps, which aren't covariant, so it is done
+    // after resolving aliases. Types with binders are left to the cases below, which test their parts.
+    def widenBounds(tpe: s.Type): s.Type = tpe match {
+      case s.TypeBounds(s.NothingType(), hi, _) => widenBounds(hi)
+      case _: s.FunctionType | _: s.PiType | _: s.SigmaType | _: s.RefinementType | _: s.MapType => tpe
+      case s.NAryType(tps, recons) => recons(tps.map(widenBounds))
+    }
+    val tpe = widenBounds(dealias(expected)(using scope.symbols))
+    ((dealias(in)(using scope.symbols), tpe) match {
       case (tp1, tp2) if (
         tp1 == tp2 &&
         !s.typeOps.typeParamsOf(tp2).exists { t2 =>
@@ -552,6 +716,38 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
           convert(e, in, vd.tpe),
           scope.transform(pred, s.BooleanType().copiedFrom(pred))
         ).copiedFrom(e)
+
+      case (_, ct @ s.ClassType(id, tps)) if scope.context.hierarchyOf(id).isDefined =>
+        val root = scope.context.hierarchyOf(id).get
+        val parametric = scope.context.isParametric(root)
+        // The type tests of classes take the values of their sorts at their erased views (see `classInstance`)
+        val args = boxedArgs(root)(using scope.context)
+        def test(e: t.Expr) = instanceCall(id, e, tps.map(tp => typeCode(tp)))(using scope.context)
+        if (isObject(in)) {
+          val boxed = (e `is` hierarchyBox(root)).copiedFrom(e) && test(getRefField(e, hierarchyValue(root)))
+          if (!scope.context.mayBeUnknown(id)) boxed
+          else boxed || ((e `is` open).copiedFrom(e) && test(moveUnknown(e, None, Some(root), Seq(), args)(using scope.context)))
+        } else if (hierarchyOf(in) == Some(root) && parametric && sameEncoding(in, ct) &&
+                   !tps.flatMap(s.typeOps.typeParamsOf).exists(tp => scope.testers `contains` tp)) {
+          // The type arguments of the sort already are those of the class: only its constructors are tested
+          val sargs = sortArgs(root, in)
+          t.orJoin(constructors(id)(using scope.symbols).map { c =>
+            if (isPlaceholder(c)(using scope.symbols)) placeholderTest(e, c, sargs)(using scope.context)
+            else t.IsConstructor(e, c).copiedFrom(e)
+          })
+        } else if (hierarchyOf(in) == Some(root)) {
+          if (parametric) test(convert(e, in, s.ClassType(root, anyArgs(tps)).copiedFrom(ct))) else test(e)
+        } else hierarchyOf(in) match {
+          // An unknown object of another hierarchy may also be one of this hierarchy
+          case Some(r) if scope.context.hasUnknowns(r) && scope.context.mayBeUnknown(id) =>
+            (e `is` hierarchyExt(r)).copiedFrom(e) &&
+              test(moveUnknown(e, Some(r), Some(root), sortArgs(r, in), args)(using scope.context))
+          case _ => t.BooleanLiteral(false)
+        }
+
+      // A class outside the hierarchy of `in`, such as a marker trait, is tested on the boxed value
+      case (_, ct: s.ClassType) if hierarchyOf(in).isDefined =>
+        instanceOf(wrap(e, in), s.AnyType().copiedFrom(in), ct)
 
       case (_, s.ClassType(id, tps)) if isObject(in) =>
         t.FunctionInvocation(
@@ -724,8 +920,45 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
   // - the class definition
   // - the children class definitions
   private val classInstanceCache = new ExtractionCache[s.ClassDef, t.FunDef]({
-    (cd, context) => ClassKey(cd) + SetKey(cd.children(using context.symbols).toSet)
+    (cd, context) => ClassKey(cd) + SetKey(cd.children(using context.symbols).toOrderedSet)
   })
+
+  // Whether the field types of a sort are being transformed, whose refinements can't select fields (they
+  // aren't checked in a function, see `verification.TypeChecker.wellFormedADT`)
+  private val inSortFields = ThreadLocal.withInitial[Boolean](() => false)
+
+  private def inFields[A](in: Boolean)(a: => A): A = {
+    val prev = inSortFields.get
+    inSortFields.set(in)
+    try a finally inSortFields.set(prev)
+  }
+
+  private def sortFields[A](a: => A): A = inFields(true)(a)
+
+  // The classes whose type tests are being built, which can't be inlined into themselves
+  private val inlining = ThreadLocal.withInitial[Set[Identifier]](() => OrderedSet.empty)
+
+  /** The type test of class `id` on `e`. The tests of the classes of hierarchy sorts without type parameters
+   *  are inlined, as the tests of ADT sorts are, which Princess needs to unfold them in time (the tests that
+   *  select fields are left as calls in the field types of sorts). */
+  private def instanceCall(id: Identifier, e: t.Expr, codes: Seq[t.Expr])
+                          (using context: TransformerContext): t.Expr = {
+    val call = t.FunctionInvocation(instanceID(id), Seq(), e +: codes).copiedFrom(e)
+    if (codes.nonEmpty || context.hierarchyOf(id).isEmpty || inlining.get.contains(id)) call
+    else {
+      val fd = {
+        inlining.set(inlining.get + id)
+        try inFields(false)(classInstance(id)) finally inlining.set(inlining.get - id)
+      }
+      if (inSortFields.get && t.exprOps.exists { case _: t.ADTSelector => true case _ => false }(fd.fullBody)) call
+      else e match {
+        case v: t.Variable => t.exprOps.replaceFromSymbols(OrderedMap(fd.params.head -> v), fd.fullBody).copiedFrom(e)
+        case _ =>
+          val vd = fd.params.head.freshen
+          t.Let(vd, e, t.exprOps.replaceFromSymbols(OrderedMap(fd.params.head -> vd.toVariable), fd.fullBody)).copiedFrom(e)
+      }
+    }
+  }
 
   private def classInstance(id: Identifier)(using context: TransformerContext): t.FunDef = {
     import context.symbols
@@ -733,13 +966,17 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
     val cd = symbols.getClass(id)
     classInstanceCache.cached(cd, context) {
       mkFunDef(instanceID(id), t.DropVCs, t.Synthetic)() { _ =>
-        (("x" :: ref) +: cd.typeArgs.map(_.id.name :: code), BooleanType(), {
+        (("x" :: context.encodedClass(id)) +: cd.typeArgs.map(_.id.name :: code), BooleanType(), {
           case x +: tps =>
             given scope: Scope = context.emptyScope.testing(cd.typeArgs zip tps)
             if (cd.children.nonEmpty) {
               t.orJoin(
                 cd.typed.children.map(ccd => instanceOf(x, cd.typed.toType, ccd.toType))
               )
+            } else if (cd.flags contains s.IsPlaceholder) {
+              val args = context.hierarchyOf(id).map(boxedArgs).getOrElse(Seq())
+              placeholderTest(x, id, args) &&
+              t.andJoin(cd.fields.map(vd => instanceOf(placeholderSelect(x, id, vd.id, args), vd.tpe, vd.tpe)))
             } else {
               (x `is` cd.id) &&
               t.andJoin(cd.fields.map(vd => instanceOf(t.ADTSelector(x, vd.id), vd.tpe, vd.tpe)))
@@ -763,7 +1000,7 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
   // - the descendant class definitions
   // - the synthetic OptionSort definitions
   private val classUnapplyCache = new ExtractionCache[s.ClassDef, t.FunDef]({ (cd, context) =>
-    ClassKey(cd) + SetKey(cd.descendants(using context.symbols).toSet) + OptionSort.key(using context.symbols)
+    ClassKey(cd) + SetKey(cd.descendants(using context.symbols).toOrderedSet) + OptionSort.key(using context.symbols)
   })
 
   private def classUnapply(id: Identifier)(using context: TransformerContext): t.FunDef = {
@@ -772,21 +1009,30 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
     val cd = symbols.getClass(id)
     classUnapplyCache.cached(cd, context) {
       import OptionSort._
-      mkFunDef(unapplyID(cd.id), t.DropVCs, t.Synthetic, t.IsUnapply(isEmpty, get))() { _ =>
+      // The unapply functions of the classes of parametric hierarchies have the type parameters of their class
+      val parametric = context.hierarchyOf(cd.id).exists(context.isParametric)
+      val tparams = if (parametric) cd.typeArgs.map(tp => context.emptyScope.transform(tp)) else Seq()
+      val fd = mkFunDef(unapplyID(cd.id), t.DropVCs, t.Synthetic, t.IsUnapply(isEmpty, get))() { _ =>
         val cons = constructors(cd)
-        def condition(e: t.Expr): t.Expr = t.orJoin(cons.map(t.IsConstructor(e, _)))
+        def condition(e: t.Expr): t.Expr = t.orJoin(cons.map { c =>
+          if (isPlaceholder(c)) placeholderTest(e, c, tparams) else t.IsConstructor(e, c)
+        })
 
-        val scope = context.emptyScope.in(cd.id)
+        val scope = if (parametric) context.emptyScope else context.emptyScope.in(cd.id)
         val returnType = t.tupleTypeWrap(cd.fields.map(vd => scope.transform(vd.tpe)))
-        (Seq("x" :: ref), T(option)(returnType), { case Seq(x) =>
+        val xType = if (parametric) hierarchy(context.hierarchyOf(cd.id).get, tparams) else context.encodedClass(cd.id)
+        (Seq("x" :: xType), T(option)(returnType), { case Seq(x) =>
           if_ (condition(x)) {
-            val r = t.tupleWrap(cd.fields.map(vd => t.ADTSelector(x, vd.id)))
+            val r = t.tupleWrap(cd.fields.map { vd =>
+              if (isPlaceholder(cd.id)) placeholderSelect(x, cd.id, vd.id, tparams) else t.ADTSelector(x, vd.id)
+            })
             C(some)(returnType)(r)
           } else_ {
             C(none)(returnType)()
           }
         })
       }
+      fd.copy(tparams = tparams.map(tp => t.TypeParameterDef(tp.asInstanceOf[t.TypeParameter]))).copiedFrom(fd)
     }
   }
 
@@ -919,29 +1165,42 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
    *  `Scope`, and `tested` are tested by type codes) and whose variables are `vars`.
    */
   private case class SortFunKey(test: Boolean, sort: Identifier, from: Seq[s.Type], to: Seq[s.Type], typeParams: Int,
-                                encoded: Set[Int], boxed: Set[Int], tested: Seq[Int], vars: Seq[s.Variable])
+                                encoded: Set[Int], boxed: Set[Int], tested: Seq[Int], vars: Seq[s.Variable],
+                                hierarchy: Boolean = false)
 
   // The specialized functions, which are the same across runs since cached functions refer to them
   private val sortFun: SortFunKey => Identifier = new CachedID[SortFunKey](key =>
     FreshIdentifier((if (key.test) "is" else "as") + key.sort.name))
-  private val sortFunKeys = new java.util.concurrent.ConcurrentHashMap[Identifier, SortFunKey]
+  private val sortFunKeys = ConcurrentLookupMap.empty[Identifier, SortFunKey]
 
   /** The conversion of `e` from `sort[tps1]` to `sort[tps2]`. */
   private def sortConversion(e: t.Expr, sort: Identifier, tps1: Seq[s.Type], tps2: Seq[s.Type])
                             (using scope: Scope): t.Expr = sortFunCall(false, e, sort, tps1, tps2)
 
+  /** The conversion of `e` from the values of parametric hierarchy `root` at type arguments `tps1` to those at
+   *  `tps2`, which is specialized as the conversions of sorts are. */
+  private def hierarchyConversion(e: t.Expr, root: Identifier, tps1: Seq[s.Type], tps2: Seq[s.Type])
+                                 (using scope: Scope): t.Expr = sortFunCall(false, e, root, tps1, tps2, hierarchy = true)
+
   /** Whether `e` of type `sort[tps1]` is an instance of `sort[tps2]`. */
   private def sortInstanceTest(e: t.Expr, sort: Identifier, tps1: Seq[s.Type], tps2: Seq[s.Type])
                               (using scope: Scope): t.Expr = sortFunCall(true, e, sort, tps1, tps2)
 
-  private def sortFunCall(test: Boolean, e: t.Expr, sort: Identifier, tps1: Seq[s.Type], tps2: Seq[s.Type])
+  private def sortFunCall(test: Boolean, e: t.Expr, sort: Identifier, tps1: Seq[s.Type], tps2: Seq[s.Type],
+                          hierarchy: Boolean = false)
                          (using scope: Scope): t.Expr = {
-    val (canon, tps, fvs, vars) = canonical(tps1 ++ tps2)
-    val (from, to) = canon.splitAt(tps1.size)
-    val encoded = tps.indices.filter(i => scope.tparams(tps(i))).toSet
-    val boxed = tps.indices.filter(i => scope.boxed(tps(i)) && !scope.tparams(tps(i))).toSet
+    // An encoded type parameter is an `Object`, as `Any` is, so a conversion to or from it is the same as one
+    // to or from `Any`. Erasing it lets the conversions of a value to a generic position (such as an argument
+    // `LArray[T]` of a generic function) and to `Any` share their function, so that the solver doesn't need
+    // induction to show that copies of the same conversion agree. Tests keep their type parameters, which
+    // they may test by their codes.
+    val (args1, args2) = if (test) (tps1, tps2) else (tps1.map(erasedBy), tps2.map(erasedBy))
+    val (canon, tps, fvs, vars) = canonical(args1 ++ args2)
+    val (from, to) = canon.splitAt(args1.size)
+    val encoded = tps.indices.filter(i => scope.tparams(tps(i))).toOrderedSet
+    val boxed = tps.indices.filter(i => scope.boxed(tps(i)) && !scope.tparams(tps(i))).toOrderedSet
     val tested = if (test) tps.indices.filter(i => scope.testers.contains(tps(i))) else Seq()
-    val key = SortFunKey(test, sort, from, to, tps.size, encoded, boxed, tested, vars)
+    val key = SortFunKey(test, sort, from, to, tps.size, encoded, boxed, tested, vars, hierarchy)
     val id = sortFun(key)
     sortFunKeys.putIfAbsent(id, key)
 
@@ -952,11 +1211,24 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
     ).copiedFrom(e)
   }
 
+  /** Whether the conversion of the values of `from` to `to` (canonical types without type parameters) widens them:
+   *  it only boxes some of their first-order components into `Object`, so that the inverse conversion, which
+   *  unboxes them, maps its results back to its arguments. */
+  private def isWidening(from: s.Type, to: s.Type)(using context: TransformerContext): Boolean = (from, to) match {
+    case _ if !context.isFirstOrderType(from, allowTypeParams = false) => false
+    case _ if from == to => true
+    case (_, s.AnyType()) => true
+    case (s.ADTType(id1, tps1), s.ADTType(id2, tps2)) => id1 == id2 && (tps1 zip tps2).forall(isWidening.tupled)
+    case (s.TupleType(tps1), s.TupleType(tps2)) => tps1.size == tps2.size && (tps1 zip tps2).forall(isWidening.tupled)
+    case (s.ClassType(id1, tps1), s.ClassType(id2, tps2)) => id1 == id2 && (tps1 zip tps2).forall(isWidening.tupled)
+    case _ => false
+  }
+
   /** The specialized function `id`. */
   private def sortFunDefinition(id: Identifier)(using context: TransformerContext): t.FunDef = {
     import context.symbols
     import symbols.given
-    val SortFunKey(test, sortID, from, to, nTps, encoded, boxed, tested, vars) = sortFunKeys.get(id)
+    val SortFunKey(test, sortID, from, to, nTps, encoded, boxed, tested, vars, isHierarchy) = sortFunKeys(id)
     val tps = (0 until nTps).map(canonTypeParam)
     val codeVds = tested.map(i => t.ValDef(FreshIdentifier("T" + i), code))
     // The type parameters and parameter of the function are those of the call, whose tested type parameters
@@ -966,17 +1238,43 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
 
     // The variables keep their identifiers, so that the body refers to the parameters
     val varVds = vars.map(v => t.ValDef(v.id, stripRefinements(scope.transform(v.tpe))))
-    val varMap = varVds.map(vd => vd.id -> vd.toVariable).toMap
+    val varMap = varVds.map(vd => vd.id -> vd.toVariable).toOrderedMap
     def withParams(e: t.Expr): t.Expr = t.exprOps.postMap {
       case v: t.Variable if varMap.contains(v.id) => Some(varMap(v.id))
       case _ => None
     } (e)
 
-    val sort = symbols.getSort(sortID)
-    val x = ("x" :: carrier.transform(s.ADTType(sortID, from))).toVariable
-    val constructors = sort.typed(from).constructors zip sort.typed(to).constructors
+    lazy val sort = symbols.getSort(sortID)
+    val x = ("x" :: (
+      if (isHierarchy) hierarchy(sortID, hierarchyArgs(from)) else carrier.transform(s.ADTType(sortID, from))
+    )).toVariable
+    lazy val constructors = sort.typed(from).constructors zip sort.typed(to).constructors
 
-    val (returnType, fullBody) = if (test) {
+    // The conversion `body`, with the postcondition that the inverse conversion maps its results back to `x`
+    // when it widens values of a first-order sort or hierarchy
+    def injective(body: t.Expr, retType: t.Type): t.Expr =
+      if (nTps == 0 && context.isFirstOrder(sortID) && (from zip to).forall(isWidening.tupled)) {
+        val res = t.ValDef.fresh("res", retType)
+        t.Ensuring(body, t.Lambda(Seq(res),
+          t.Equals(sortFunCall(false, res.toVariable, sortID, to, from, isHierarchy), x)))
+      } else body
+
+    val (returnType, fullBody) = if (isHierarchy) {
+      // The conversion of the values of a parametric hierarchy, of which unknown objects keep their fields
+      val members = TypeEncoding.this.constructors(sortID).filterNot(isPlaceholder).map(symbols.getClass)
+      val conversions = members.map { cd =>
+        (x `is` cd.id, t.ADT(cd.id, hierarchyArgs(to), cd.typed(from).fields zip cd.typed(to).fields map { case (vi, vo) =>
+          convert(x.getField(vi.id), vi.tpe, vo.tpe)
+        }): t.Expr)
+      } ++ (if (context.hasUnknowns(sortID)) Seq((x `is` hierarchyExt(sortID),
+        moveUnknown(x, Some(sortID), Some(sortID), hierarchyArgs(from), hierarchyArgs(to)))) else Seq())
+      val body = conversions.init.foldRight(conversions.last._2) {
+        case ((cond, thenn), elze) => t.IfExpr(cond, thenn, elze)
+      }
+      // A widening conversion is injective, as for sorts below. Unknown objects keep their fields.
+      val retType = hierarchy(sortID, hierarchyArgs(to))
+      (retType, injective(body, retType))
+    } else if (test) {
       (t.BooleanType(), t.orJoin(constructors map { case (ci, co) =>
         (x `is` ci.id) && t.andJoin(ci.fields zip co.fields map { case (vi, vo) =>
           instanceOf(x.getField(vi.id), vi.tpe, vo.tpe)
@@ -988,9 +1286,14 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
           convert(x.getField(vi.id), vi.tpe, vo.tpe)
         }*))
       }
-      (scope.transform(s.ADTType(sortID, to)), conversions.init.foldRight(conversions.last._2: t.Expr) {
+      val body = conversions.init.foldRight(conversions.last._2: t.Expr) {
         case ((cond, thenn), elze) => t.IfExpr(cond, thenn, elze)
-      })
+      }
+      // A widening conversion is injective, as its inverse maps its results back to its arguments. This holds by
+      // construction (by induction on the values), and the postcondition gives it to the solver, which would
+      // otherwise need induction to show that equal conversions come from equal values.
+      val retType = scope.transform(s.ADTType(sortID, to))
+      (retType, injective(body, retType))
     }
 
     new t.FunDef(
@@ -1000,17 +1303,17 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
       returnType,
       withParams(fullBody),
       Seq(t.DropVCs, t.Synthetic)
-    ).setPos(sort)
+    ).setPos(if (isHierarchy) symbols.getClass(sortID).getPos else sort.getPos)
   }
 
   /** The specialized functions that `funs` call, transitively, apart from `known` ones. */
   private def sortFunDefinitions(funs: Iterable[t.FunDef], known: Set[Identifier])
                                 (using context: TransformerContext): Seq[t.FunDef] = {
     def callsIn(fd: t.FunDef): Set[Identifier] = {
-      var res = Set.empty[Identifier]
+      var res = OrderedSet.empty[Identifier]
       val traverser = new t.ConcreteStainlessSelfTreeTraverser {
         override def traverse(e: t.Expr): Unit = e match {
-          case t.FunctionInvocation(id, _, _) if sortFunKeys.containsKey(id) => res += id; super.traverse(e)
+          case t.FunctionInvocation(id, _, _) if sortFunKeys.contains(id) => res += id; super.traverse(e)
           case _ => super.traverse(e)
         }
       }
@@ -1018,8 +1321,8 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
       res
     }
 
-    var todo = funs.flatMap(callsIn).toSet -- known
-    var definitions = Map.empty[Identifier, t.FunDef]
+    var todo = funs.flatMap(callsIn).toOrderedSet -- known
+    var definitions = OrderedMap.empty[Identifier, t.FunDef]
     while (todo.nonEmpty) {
       val id = todo.head
       val fd = sortFunDefinition(id)
@@ -1061,7 +1364,7 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
   }
 
   protected object ExprMapping {
-    def empty: ExprMapping = new ExprMapping(Map.empty)
+    def empty: ExprMapping = new ExprMapping(OrderedMap.empty)
   }
 
   protected class Scope private(
@@ -1107,6 +1410,23 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
 
       case s.UnknownType(_) => transform(s.AnyType().copiedFrom(tp))
 
+      case ct: s.ClassType if context.hierarchyOf(ct.id).isDefined =>
+        val root = context.hierarchyOf(ct.id).get
+        val parametric = context.isParametric(root)
+        val rootType =
+          if (parametric) s.ClassType(root, ct.tps).copiedFrom(tp)
+          else erased(s.ClassType(root, symbols.getClass(root).typeArgs).copiedFrom(tp))
+        val args = sortArgs(root, ct)(using this)
+        refinement(("x" :: hierarchy(root, args).copiedFrom(tp)).copiedFrom(tp)) { x =>
+          val test =
+            // The unknown objects of the sort that are members of none of its placeholders aren't values
+            if (context.hasUnknowns(root) && ct.id == root)
+              if (inSortFields.get) t.FunctionInvocation(hierarchyKnownID(root), args, Seq(x)).copiedFrom(tp)
+              else context.knownBody(root, x)
+            else instanceOf(x, rootType, ct)
+          t.Annotated(test, Seq(t.DropConjunct)).copiedFrom(tp)
+        }.copiedFrom(tp)
+
       case ct: s.ClassType =>
         refinement(("x" :: ref.copiedFrom(tp)).copiedFrom(tp)) {
           x => t.Annotated(instanceOf(x, s.AnyType().copiedFrom(tp), ct), Seq(t.DropConjunct)).copiedFrom(tp)
@@ -1147,14 +1467,31 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
     }
 
     override def transform(e: s.Expr, inType: s.Type): t.Expr = e match {
-      case s.ClassConstructor(ct, args) =>
-        t.ADT(ct.id, Seq(), (erased(ct).tcd.fields zip args).map {
+      case s.ClassConstructor(ct, args) if isPlaceholder(ct.id)(using symbols) =>
+        throw inox.FatalError(s"Unexpected construction of the placeholder ${ct.id}")
+
+      // The values of the classes of parametric hierarchies keep their type arguments
+      case s.ClassConstructor(ct, args) if parametricHierarchyOf(ct)(using this).isDefined =>
+        convert(t.ADT(ct.id, hierarchyArgs(ct.tps)(using this), (ct.tcd.fields zip args).map {
           case (vd, arg) => convert(transform(arg), arg.getType, vd.tpe)
-        }).copiedFrom(e)
+        }).copiedFrom(e), ct, inType)
+
+      case s.ClassConstructor(ct, args) =>
+        convert(t.ADT(ct.id, Seq(), (erased(ct).tcd.fields zip args).map {
+          case (vd, arg) => convert(transform(arg), arg.getType, vd.tpe)
+        }).copiedFrom(e), ct, inType)
 
       case s.ClassSelector(expr, id) =>
-        val field = erased(expr.getType).asInstanceOf[s.ClassType].tcd.fields.find(_.id == id).get
-        convert(t.ADTSelector(transform(expr), id).copiedFrom(e), field.getType, inType)
+        val ct = expr.getType match {
+          case ct: s.ClassType if parametricHierarchyOf(ct)(using this).isDefined => ct
+          case tpe => erased(tpe).asInstanceOf[s.ClassType]
+        }
+        val field = ct.tcd.fields.find(_.id == id).get
+        val selected =
+          if (isPlaceholder(ct.id)(using symbols))
+            placeholderSelect(transform(expr), ct.id, id, sortArgs(context.hierarchyOf(ct.id).get, ct)(using this))(using context)
+          else t.ADTSelector(transform(expr), id).copiedFrom(e)
+        convert(selected, field.getType, inType)
 
       case s.IsInstanceOf(expr, tpe) =>
         instanceOf(transform(expr), expr.getType, tpe).copiedFrom(e)
@@ -1163,20 +1500,20 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
         val vd = t.ValDef.fresh("x", transform(expr.getType)).copiedFrom(e)
         val cond = instanceOf(vd.toVariable, expr.getType, tpe).copiedFrom(e)
         if (cond == BooleanLiteral(true))
-          transform(expr)
+          convert(transform(expr), expr.getType, inType)
         else
-          t.Let(vd, transform(expr), t.Assert(
+          convert(t.Let(vd, transform(expr), t.Assert(
             cond,
             Some("Cast error"),
             convert(vd.toVariable, expr.getType, tpe).copiedFrom(e)
-          ).copiedFrom(e)).copiedFrom(e)
+          ).copiedFrom(e)).copiedFrom(e), tpe, inType)
 
       case fi @ s.FunctionInvocation(id, tps, args) =>
         val funScope = this `in` id
         val FunInfo(fun, tparams) = functions(id)
         val tpSubst = (fun.tparams.map(_.tp) zip tps).zipWithIndex.map {
           case ((tp, tpe), i) => tp -> (if (tparams(i)) tp else tpe)
-        }.toMap
+        }.toOrderedMap
 
         convert(t.FunctionInvocation(id,
           tps.zipWithIndex.collect { case (tp, i) if !tparams(i) => transform(tp) },
@@ -1191,7 +1528,7 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
         val FunInfo(fun, ctparams) = functions(id)
         val tpSubst = (fun.tparams.map(_.tp) zip tps).zipWithIndex.map {
           case ((tp, tpe), i) => tp -> (if (ctparams(i)) tp else tpe)
-        }.toMap
+        }.toOrderedMap
 
         val nparams = tparams.zipWithIndex.collect { case (tp, i) if ctparams(i) => code.copiedFrom(tp) }
 
@@ -1297,14 +1634,23 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
       case s.ClassPattern(ob, ct, subs) => tpe match {
         case cti: s.ClassType if (
           (cti +: cti.tcd.descendants.map(_.toType)).exists(isSubtypeOf(_, ct)) &&
-          (!(ct.tcd.cd.flags contains s.IsAbstract) && ct.tcd.children.isEmpty)
+          (!(ct.tcd.cd.flags contains s.IsAbstract) && ct.tcd.children.isEmpty) &&
+          !(ct.tcd.cd.flags contains s.IsPlaceholder) &&
+          sameEncoding(cti, ct)
         ) =>
-          val erasedTps = ct.tps.map(tp => if (isObject(tp)) tp else s.AnyType().copiedFrom(tp))
+          val parametric = parametricHierarchyOf(ct)(using this).isDefined
+          val erasedTps = ct.tps.map(tp => if (isObject(tp) || parametric) tp else s.AnyType().copiedFrom(tp))
           val semiErased = ct.copy(tps = erasedTps).copiedFrom(ct)
           t.ADTPattern(
-            ob map transform, ct.id, Seq(),
+            ob map transform, ct.id, if (parametric) hierarchyArgs(ct.tps)(using this) else Seq(),
             subs zip semiErased.tcd.fields map { case (sub, vd) => transform(sub, vd.getType) }
           ).copiedFrom(pat)
+
+        case _ if parametricHierarchyOf(ct)(using this).isDefined =>
+          instanceOfPattern(t.UnapplyPattern(
+            ob map transform, Seq(), unapplyID(ct.id), hierarchyArgs(ct.tps)(using this),
+            subs zip ct.tcd.fields map { case (sub, vd) => transform(sub, vd.getType) }
+          ).copiedFrom(pat), tpe, ct)
 
         case _ =>
           instanceOfPattern(t.UnapplyPattern(
@@ -1348,7 +1694,7 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
         val FunInfo(fun, tparams) = functions(id)
         val tpSubst = (fun.tparams.map(_.tp) zip tps).zipWithIndex.map {
           case ((tp, tpe), i) => tp -> (if (tparams(i)) tp else tpe)
-        }.toMap
+        }.toOrderedMap
 
         t.UnapplyPattern(
           ob map transform,
@@ -1404,7 +1750,7 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
 
       def computeInfo(fun: s.FunAbstraction)(infos: Map[Identifier, FunInfo]): FunInfo = {
         val tparams: Seq[s.TypeParameter] = fun.tparams.map(_.tp)
-        var simple: Set[s.TypeParameter] = tparams.toSet
+        var simple: Set[s.TypeParameter] = tparams.toOrderedSet
 
         class Traverser(override val s: self.s.type, override val t: self.s.type)
                        (using override val symbols: context.symbols.type)
@@ -1414,6 +1760,14 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
             case s.InstanceOfPattern(_, tpe) if leastUpperBound(tpe, in) == s.AnyType() =>
               simple --= s.typeOps.typeParamsOf(in.getType)
               simple --= s.typeOps.typeParamsOf(tpe.getType)
+              super.transform(pat, in)
+
+            // The classes of parametric hierarchies keep their type arguments, as ADTs do
+            case s.ClassPattern(_, ct, _) if context.hierarchyOf(ct.id).exists(context.isParametric) =>
+              if (leastUpperBound(ct, in) == s.AnyType()) {
+                simple --= s.typeOps.typeParamsOf(in.getType)
+                simple --= s.typeOps.typeParamsOf(ct.getType)
+              }
               super.transform(pat, in)
 
             case s.ClassPattern(_, ct, _) =>
@@ -1450,7 +1804,7 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
               val tparams = infos(id).tparams
               simple --= tps.zipWithIndex.flatMap { case (tp, i) =>
                 if (tparams(i)) s.typeOps.typeParamsOf(tp.getType)
-                else Set.empty[s.TypeParameter]
+                else OrderedSet.empty[s.TypeParameter]
               }
               super.transform(pat, in)
 
@@ -1474,7 +1828,11 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
 
             // A value of a generic ADT type used as `Any` is converted to `Object`, along with the values of
             // its type parameters, which therefore can't be simple
-            case _ if tpe == s.AnyType() && (e.getType match { case s.ADTType(_, tps) => tps.nonEmpty case _ => false }) =>
+            case _ if tpe == s.AnyType() && (e.getType match {
+              case s.ADTType(_, tps) => tps.nonEmpty
+              case s.ClassType(id, tps) => tps.nonEmpty && context.hierarchyOf(id).exists(context.isParametric)
+              case _ => false
+            }) =>
               simple --= s.typeOps.typeParamsOf(e.getType)
               transform(e, e.getType)
 
@@ -1482,7 +1840,7 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
               val tparams = infos(id).tparams
               simple --= tps.zipWithIndex.flatMap { case (tp, i) =>
                 if (tparams(i)) s.typeOps.typeParamsOf(tp.getType)
-                else Set.empty[s.TypeParameter]
+                else OrderedSet.empty[s.TypeParameter]
               }
               super.transform(e, tpe)
 
@@ -1490,14 +1848,14 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
           }
 
           override def transform(tpe: s.Type): t.Type = tpe match {
-            case s.ClassType(id, tps) =>
+            case s.ClassType(id, tps) if !context.hierarchyOf(id).exists(context.isParametric) =>
               simple --= tps.flatMap(tp => s.typeOps.typeParamsOf(tp))
               super.transform(tpe)
 
             case tp: s.TypeParameter if simple(tp) =>
               val bounds = tp.flags.collect {
                 case s.Bounds(lo, hi) => Seq(lo, hi)
-              }.flatten.toSet
+              }.flatten.toOrderedSet
 
               val boundParams = tparams.filter(bounds.flatMap(s.typeOps.typeParamsOf))
 
@@ -1524,19 +1882,19 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
 
         // Sort invariants must keep the type parameters of their sort. When they call functions whose type
         // parameters are encoded, the values of their type parameters are boxed (see `wrap`).
-        if (fun.flags contains s.IsInvariant) simple = tparams.toSet
+        if (fun.flags contains s.IsInvariant) simple = tparams.toOrderedSet
 
         val nonSimpleParamsIndices = tparams.zipWithIndex.collect {
           case (tp, i) if !simple(tp) => i
-        }.toSet
+        }.toOrderedSet
 
         FunInfo(fun, nonSimpleParamsIndices)
       }
 
       val functions = context.symbols.functions.values.toSeq.flatMap { fd =>
         val inners = s.exprOps.collect {
-          case s.LetRec(fds, _) => fds.toSet
-          case _ => Set.empty[s.LocalFunDef]
+          case s.LetRec(fds, _) => fds.toOrderedSet
+          case _ => OrderedSet.empty[s.LocalFunDef]
         } (fd.fullBody)
 
         Seq(s.Outer(fd)) ++ inners.map(s.Inner(_))
@@ -1544,9 +1902,9 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
 
       val infos = inox.utils.fixpoint { (infos: Map[Identifier, FunInfo]) =>
         infos.map { case (id, info) => id -> computeInfo(info.fun)(infos) }
-      } (functions.map(fun => fun.id -> FunInfo(fun, Set.empty)).toMap)
+      } (functions.map(fun => fun.id -> FunInfo(fun, OrderedSet.empty)).toOrderedMap)
 
-      new Scope(infos, Set.empty, ExprMapping.empty, ExprMapping.empty, Set.empty)
+      new Scope(infos, OrderedSet.empty, ExprMapping.empty, ExprMapping.empty, OrderedSet.empty)
     }
   }
 
@@ -1556,11 +1914,11 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
     import symbols.{given, _}
     given emptyScope: Scope = Scope.empty(using this)
 
-    private val regularSorts = scala.collection.concurrent.TrieMap.empty[Identifier, Boolean]
+    private val regularSorts = ConcurrentLookupMap.empty[Identifier, Boolean]
 
     /** Whether the instances of sort `id` that its values contain are finitely many (see `sortFunCall`). */
     def isRegular(id: Identifier): Boolean = regularSorts.getOrElseUpdate(id, {
-      var seen = Set.empty[s.ADTType]
+      var seen = OrderedSet.empty[s.ADTType]
       var todo = List(s.ADTType(id, symbols.getSort(id).typeArgs))
       while (todo.nonEmpty && seen.size <= 100) {
         val tpe = todo.head
@@ -1568,19 +1926,72 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
         if (!seen(tpe)) {
           seen += tpe
           todo ++= tpe.getSort.constructors.flatMap(_.fields).flatMap(vd => s.typeOps.collect[s.ADTType] {
-            case at: s.ADTType => Set(at)
-            case _ => Set.empty
+            case at: s.ADTType => OrderedSet(at)
+            case _ => OrderedSet.empty
           } (vd.tpe))
         }
       }
       todo.isEmpty
     })
 
+    private val firstOrderSorts = scala.collection.concurrent.TrieMap.empty[Identifier, Boolean]  // scalafix:ok NoHashCollections; lookups only
+
+    /** The parametric hierarchy (by its root) whose classes are the values of `tpe`, if any. */
+    private def parametricRoot(tpe: s.ClassType): Option[Identifier] = hierarchyOf(tpe.id).filter(isParametric)
+
+    /** The types of the fields of the values of `id`, a regular sort or the root of a parametric hierarchy (whose
+     *  unknown objects only have fields that don't depend on its type arguments). */
+    private def fieldTypes(id: Identifier): Seq[s.Type] =
+      if (symbols.sorts.contains(id)) symbols.getSort(id).constructors.flatMap(_.fields).map(_.tpe)
+      else symbols.classes.values.toSeq.filter(cd => hierarchyOf(cd.id) == Some(id)).flatMap(_.fields).map(_.tpe)
+
+    /** Whether the values of `id`, a regular sort or the root of a parametric hierarchy, are first-order: built
+     *  from constructors, tuples and primitive values only, so that two values are equal exactly when their
+     *  components are (see `isWidening`). */
+    def isFirstOrder(id: Identifier): Boolean = firstOrderSorts.getOrElseUpdate(id,
+      (!symbols.sorts.contains(id) || isRegular(id)) && {
+        var seen = OrderedSet.empty[Identifier]
+        var todo = List(id)
+        var ok = true
+        while (ok && todo.nonEmpty) {
+          val sid = todo.head
+          todo = todo.tail
+          if (!seen(sid)) {
+            seen += sid
+            for (tpe <- fieldTypes(sid)) {
+              ok &&= isFirstOrderType(tpe, allowTypeParams = true, nested = false)
+              todo ++= s.typeOps.collect[Identifier] {
+                case s.ADTType(sid2, _) => OrderedSet(sid2)
+                case ct: s.ClassType => parametricRoot(ct).fold(OrderedSet.empty[Identifier])(OrderedSet(_))
+                case _ => OrderedSet.empty
+              } (tpe)
+            }
+          }
+        }
+        ok
+      })
+
+    /** Whether `tpe` is built from sorts and classes (first-order ones, if `nested`), tuples, primitive types and
+     *  `Any` (and type parameters, if allowed). The values of classes of hierarchies that aren't parametric don't
+     *  depend on their type arguments, which their conversions then leave unchanged. */
+    def isFirstOrderType(tpe: s.Type, allowTypeParams: Boolean, nested: Boolean = true): Boolean = tpe match {
+      case _: s.TypeParameter => allowTypeParams
+      case s.AnyType() | s.IntegerType() | s.BooleanType() | s.CharType() | s.RealType() | s.StringType() |
+           s.UnitType() | s.BVType(_, _) | s.FPType(_, _) => true
+      case s.TupleType(tps) => tps.forall(isFirstOrderType(_, allowTypeParams, nested))
+      case s.ADTType(sid, tps) => tps.forall(isFirstOrderType(_, allowTypeParams, nested)) && (!nested || isFirstOrder(sid))
+      case ct @ s.ClassType(_, tps) => parametricRoot(ct) match {
+        case Some(root) => tps.forall(isFirstOrderType(_, allowTypeParams, nested)) && (!nested || isFirstOrder(root))
+        case None => true
+      }
+      case _ => false
+    }
+
     private val (tplSizes, funSizes, bvSizes, fpSizes) = {
-      var tplSizes: Set[Int] = Set.empty
-      var funSizes: Set[Int] = Set.empty
-      var bvSizes: Set[(Boolean, Int)] = Set.empty
-      var fpSizes: Set[(Int, Int)] = Set.empty
+      var tplSizes: Set[Int] = OrderedSet.empty
+      var funSizes: Set[Int] = OrderedSet.empty
+      var bvSizes: Set[(Boolean, Int)] = OrderedSet.empty
+      var fpSizes: Set[(Int, Int)] = OrderedSet.empty
 
       object traverser extends s.ConcreteOOSelfTreeTraverser {
         override def traverse(pat: s.Pattern): Unit = pat match {
@@ -1613,12 +2024,212 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
       (tplSizes, funSizes, bvSizes, fpSizes)
     }
 
+    /** The hierarchies whose values are encoded by sorts of their own instead of `Object`, by class, as the
+     *  representative of the roots of the hierarchy.
+     *
+     *  The roots of the hierarchy of a class are the roots it extends that were sealed in the program, or the
+     *  root of its first parents if it extends none (an open root, see [[methods.Sealing]]). The other roots it
+     *  extends are markers, which stay encoded by `Object` with all their classes. The roots that a class shares
+     *  are in the same hierarchy. A hierarchy has its own sort when its roots are abstract, and its classes with
+     *  children are sealed. Conversions to `Any` (and to markers) box the values of a hierarchy into `Object`. */
+    private lazy val hierarchies: Map[Identifier, Identifier] = {
+      def isOpen(id: Identifier) = symbols.getClass(id).flags contains s.IsOpen
+      def allRoots(cd: s.ClassDef): Seq[Identifier] =
+        (cd +: cd.ancestors.map(_.cd)).filter(_.parents.isEmpty).map(_.id).distinct
+      def firstRoot(cd: s.ClassDef): Identifier = cd.parents.headOption match {
+        case Some(ct) => firstRoot(symbols.getClass(ct.id))
+        case None => cd.id
+      }
+      def classRoots(cd: s.ClassDef): Seq[Identifier] = allRoots(cd).filterNot(isOpen) match {
+        case Seq() => Seq(firstRoot(cd))
+        case rs => rs
+      }
+
+      val classes = symbols.classes.values.toSeq
+      val markers = classes.flatMap(cd => allRoots(cd).filterNot(classRoots(cd).contains)).toOrderedSet
+
+      // The roots that a class shares are in the same hierarchy
+      val parent = MutableOrderedMap.empty[Identifier, Identifier]
+      def find(id: Identifier): Identifier = parent.get(id) match {
+        case Some(p) if p != id => val r = find(p); parent(id) = r; r
+        case _ => id
+      }
+      for (cd <- classes; rs = classRoots(cd); r <- rs.drop(1)) {
+        val (r1, r2) = (find(rs.head), find(r))
+        if (r1 != r2) parent(r2) = r1
+      }
+
+      val roots = classes.filter(_.parents.isEmpty).map(_.id)
+      roots.orderedGroupBy(find).values.toSeq.flatMap { rs =>
+        val members = rs.flatMap(r => symbols.getClass(r) +: symbols.getClass(r).descendants).distinct
+        val eligible = rs.forall { r =>
+            val rcd = symbols.getClass(r)
+            !markers(r) && (rcd.flags contains s.IsAbstract) && (rcd.flags contains s.IsSealed)
+          } && members.forall { cd =>
+            cd.typeMembers.isEmpty &&
+            (cd.children.isEmpty || (cd.flags contains s.IsSealed)) &&
+            !(cd.flags contains s.IsExtensible)
+          }
+        if (eligible) {
+          val rep = rs.minBy(_.globalId)
+          members.map(_.id -> rep)
+        } else Seq.empty
+      }.toOrderedMap
+    }
+
+    /** The representative root of the hierarchy of class `id`, when the hierarchy has its own sort. */
+    def hierarchyOf(id: Identifier): Option[Identifier] = hierarchies.get(id)
+
+    /** The roots of the hierarchies whose sorts keep the type parameters of their root, instead of erasing them.
+     *  The values of these sorts keep the type arguments of their classes, so that a field of a type argument
+     *  holds a value of that type rather than an `Object` (which would make `Object` appear in negative
+     *  positions of its own sorts as soon as a function of a type argument is a field, see
+     *  `TypeChecker.checkPositivity`). This needs the classes of the hierarchy to have the type parameters of its
+     *  single root, in order and without variance or bounds, and to extend their parents at their own type
+     *  parameters, and that the classes of parametric hierarchies they mention have type parameters as type
+     *  arguments (their type tests then only depend on their constructors). */
+    private lazy val parametricRoots: Set[Identifier] = {
+      val members = hierarchies.toSeq.orderedGroupMap(_._2)(p => symbols.getClass(p._1))
+      def plain(cd: s.ClassDef) = cd.tparams.forall(tpd =>
+        !tpd.flags.exists { case s.Variance(_) | s.Bounds(_, _) => true case _ => false })
+      val candidates = members.collect {
+        case (root, cds) if {
+          val rcd = symbols.getClass(root)
+          rcd.tparams.nonEmpty && cds.filter(_.parents.isEmpty).map(_.id) == Seq(root) && cds.forall { cd =>
+            cd.tparams.size == rcd.tparams.size && plain(cd) && classInvariant(cd).isEmpty &&
+            cd.parents.forall(ct => hierarchyOf(ct.id) != Some(root) || ct.tps == cd.typeArgs)
+          }
+        } => root
+      }.toOrderedSet
+      candidates.filter { root =>
+        members(root).forall(_.fields.forall(vd => !s.typeOps.exists {
+          case s.ClassType(id, tps) =>
+            hierarchyOf(id).exists(candidates) && !tps.forall(_.isInstanceOf[s.TypeParameter])
+          case _ => false
+        } (vd.tpe)))
+      }
+    }
+
+    /** Whether the sort of the hierarchy of `root` keeps the type parameters of `root` (see `parametricRoots`). */
+    def isParametric(root: Identifier): Boolean = parametricRoots(root)
+
+    /** The type parameters of the sort of the hierarchy of `root`, which are those of `root` if parametric. */
+    private def hierarchyTparams(root: Identifier): Seq[t.TypeParameter] =
+      if (isParametric(root)) symbols.getClass(root).typeArgs.map(tp => emptyScope.transform(tp).asInstanceOf[t.TypeParameter])
+      else Seq()
+
+    /** The type of the encoded values of class `id`, without the refinement of their type test. */
+    def encodedClass(id: Identifier): t.Type = hierarchyOf(id) match {
+      case Some(root) => hierarchy(root, boxedArgs(root)(using this))
+      case None => ref
+    }
+
+    private def constructor(cd: s.ClassDef, sort: Identifier): t.ADTConstructor = {
+      val anys = cd.typeArgs.map(tp => s.AnyType().copiedFrom(tp))
+      // Fields whose types mention type parameters of the class aren't refined by their type tests: the type
+      // test of the class already covers them, and refinements of the fields of a sort are unrolled for every
+      // value of the sort. The type test of the class skips the other fields, which keep their refinements.
+      val fields = (cd.fields zip sortFields(cd.typed(anys).fields.map(emptyScope.transform))).map { case (field, vd) =>
+        vd.tpe match {
+          case t.RefinementType(v, t.Annotated(_, Seq(t.DropConjunct)))
+              if s.typeOps.typeParamsOf(field.tpe).exists(cd.typeArgs.contains) =>
+            vd.copy(tpe = v.tpe).copiedFrom(vd)
+          case _ => vd
+        }
+      }
+      new t.ADTConstructor(cd.id, sort, fields).copiedFrom(cd)
+    }
+
+    private val concreteClasses = symbols.classes.values.toSeq.sortBy(_.id).filterNot(_.flags contains s.IsAbstract)
+
+    val placeholders = concreteClasses.filter(_.flags contains s.IsPlaceholder)
+
+    // The classes encoded by constructors of their own, as the placeholders are encoded by unknown objects
+    private val constructed = concreteClasses.filterNot(_.flags contains s.IsPlaceholder)
+
+    private val hierarchyRoots: Seq[Identifier] = concreteClasses.flatMap(cd => hierarchyOf(cd.id)).distinct
+
+    private val unknownRoots: Set[Identifier] = placeholders.flatMap(cd => hierarchyOf(cd.id)).toOrderedSet
+
+    /** Whether the sort of the hierarchy of `root` has unknown objects, the members of its placeholders. */
+    def hasUnknowns(root: Identifier): Boolean = unknownRoots(root)
+
+    private val unknownClasses: Set[Identifier] =
+      placeholders.flatMap(cd => cd.ancestors(using symbols).map(_.id) :+ cd.id).toOrderedSet
+
+    /** Whether the values of class `id` may be unknown objects, the members of the placeholders it has. */
+    def mayBeUnknown(id: Identifier): Boolean = unknownClasses(id)
+
+    private def classInvariant(cd: s.ClassDef): Option[Identifier] =
+      cd.flags.collectFirst { case s.HasADTInvariant(id) => id }
+
+    private def invariantClasses(root: Identifier): Seq[s.ClassDef] =
+      symbols.classes.values.toSeq.filter(cd => hierarchyOf(cd.id) == Some(root) && classInvariant(cd).isDefined)
+
+    private def hasInvariant(root: Identifier): Boolean = invariantClasses(root).nonEmpty
+
+    /** Whether `x`, a value of the sort of the hierarchy of `root`, isn't an unknown object that is a member
+     *  of none of its placeholders. (The type of the root says so, rather than the invariant of the sort,
+     *  which costs more to some solvers.) */
+    def knownBody(root: Identifier, x: t.Variable): t.Expr =
+      t.Implies((x `is` hierarchyExt(root)).copiedFrom(x), t.orJoin(placeholders
+        .filter(cd => hierarchyOf(cd.id) == Some(root))
+        .map(cd => selectField(x, x.tpe, memberField(root -> cd.id))))).copiedFrom(x)
+
+    def hierarchyKnown: Seq[t.FunDef] = hierarchyRoots.filter(hasUnknowns).map { root =>
+      val tparams = hierarchyTparams(root)
+      val p = t.ValDef.fresh("x", hierarchy(root, tparams)).copiedFrom(symbols.getClass(root))
+      new t.FunDef(hierarchyKnownID(root), tparams.map(t.TypeParameterDef(_)), Seq(p), t.BooleanType(),
+        knownBody(root, p.toVariable),
+        Seq(t.Synthetic, t.DropVCs)).copiedFrom(symbols.getClass(root))
+    }
+
+    /** The invariant of the sort of the hierarchy of `root`: the invariants of the classes of its values. */
+    def hierarchyInvariants: Seq[t.FunDef] = hierarchyRoots.filter(hasInvariant).map { root =>
+      val rcd = symbols.getClass(root)
+      val x = s.ValDef.fresh("x", erased(s.ClassType(root, rcd.typeArgs).copiedFrom(rcd))).copiedFrom(rcd)
+      val body = s.andJoin(invariantClasses(root).map { cd =>
+        val ct = erased(s.ClassType(cd.id, cd.typeArgs).copiedFrom(cd))
+        val inv = symbols.getFunction(classInvariant(cd).get)
+        s.Implies(
+          s.IsInstanceOf(x.toVariable, ct).copiedFrom(cd),
+          s.FunctionInvocation(inv.id, inv.tparams.map(tp => s.AnyType().copiedFrom(tp)),
+            Seq(s.AsInstanceOf(x.toVariable, ct).copiedFrom(cd))).copiedFrom(cd)
+        ).copiedFrom(cd)
+      })
+      val p = t.ValDef.fresh("x", hierarchy(root)).copiedFrom(rcd)
+      new t.FunDef(hierarchyInvID(root), Seq(), Seq(p), t.BooleanType(),
+        t.Let(emptyScope.transform(x), p.toVariable, emptyScope.transform(body, s.BooleanType())).copiedFrom(rcd),
+        Seq(t.Synthetic, t.DropVCs)
+      ).copiedFrom(rcd)
+    }
+
+    // The constructor of class `cd` in the sort of parametric hierarchy `root`, at the type parameters of `root`
+    private def parametricConstructor(cd: s.ClassDef, root: Identifier): t.ADTConstructor = {
+      val rcd = symbols.getClass(root)
+      new t.ADTConstructor(cd.id, hierarchyID(root),
+        sortFields(cd.typed(rcd.typeArgs).fields.map(emptyScope.transform))).copiedFrom(cd)
+    }
+
+    val hierarchySorts: Seq[t.ADTSort] = hierarchyRoots.map { root =>
+      val rcd = symbols.getClass(root)
+      new t.ADTSort(hierarchyID(root), hierarchyTparams(root).map(t.TypeParameterDef(_)),
+        constructed.filter(cd => hierarchyOf(cd.id) == Some(root)).map(cd =>
+          if (isParametric(root)) parametricConstructor(cd, root) else constructor(cd, hierarchyID(root))) ++
+        (if (hasUnknowns(root))
+          Seq(new t.ADTConstructor(hierarchyExt(root), hierarchyID(root), unknownFields(Some(root))(using this)))
+        else Seq()),
+        Seq(t.Synthetic) ++
+          (if (hasInvariant(root)) Seq(t.HasADTInvariant(hierarchyInvID(root))) else Seq())
+      ).copiedFrom(rcd)
+    }
+
     val refSort = new t.ADTSort(refID, Seq(),
-      symbols.classes.values.toSeq.filterNot(_.flags contains s.IsAbstract).map { cd =>
-        val anys = cd.typeArgs.map(tp => s.AnyType().copiedFrom(tp))
-        val fields = cd.typed(anys).fields.map(emptyScope.transform)
-        new t.ADTConstructor(cd.id, refID, fields).copiedFrom(cd)
-      } ++ symbols.sorts.values.toSeq.map { sort =>
+      constructed.filter(cd => hierarchyOf(cd.id).isEmpty).map(constructor(_, refID)) ++
+      hierarchyRoots.map { root =>
+        new t.ADTConstructor(hierarchyBox(root), refID,
+          Seq(t.ValDef(hierarchyValue(root), hierarchy(root, boxedArgs(root)(using this)))))
+      } ++ symbols.sorts.values.toSeq.sortBy(_.id).map { sort =>
         new t.ADTConstructor(adt(sort.id), refID, Seq(t.ValDef(
           adtValue(sort.id),
           t.ADTType(sort.id, sort.typeArgs.map(tp => ref.copiedFrom(tp))).copiedFrom(sort)
@@ -1642,17 +2253,17 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
         new t.ADTConstructor(bag,  refID, Seq(t.ValDef(bagValue,  t.BagType(ref)))),
         new t.ADTConstructor(map,  refID, Seq(t.ValDef(mapValue,  t.MapType(ref, ref)))),
         new t.ADTConstructor(unit, refID, Seq()),
-        new t.ADTConstructor(open, refID, Seq(t.ValDef(openValue, t.IntegerType())))
+        new t.ADTConstructor(open, refID, unknownFields(None)(using this))
       ), Seq(t.Synthetic))
 
     def transform(fd: s.FunDef): t.FunDef = emptyScope.transform(fd)
 
-    def transform(sort: s.ADTSort): t.ADTSort = emptyScope.transform(sort)
+    def transform(sort: s.ADTSort): t.ADTSort = sortFields(emptyScope.transform(sort))
 
     def functions: Seq[t.FunDef] =
       symbols.classes.keys.toSeq.flatMap(id => Seq(classInstance(id)(using this), classUnapply(id)(using this))) ++
-      symbols.sorts.keys.flatMap(id => Seq(sortInstance(id)(using this), sortConvert(id)(using this))) ++
-      OptionSort.functions ++ Seq(unapplyAny(using this), box, unbox)
+      symbols.sorts.keySet.flatMap(id => Seq(sortInstance(id)(using this), sortConvert(id)(using this))) ++
+      OptionSort.functions ++ hierarchyInvariants ++ hierarchyKnown ++ Seq(unapplyAny(using this), box, unbox)
 
     private def box: t.FunDef = {
       val tp = t.TypeParameter.fresh("T")
@@ -1668,7 +2279,7 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
     }
 
     def sorts: Seq[t.ADTSort] =
-      OptionSort.sorts :+ refSort
+      OptionSort.sorts ++ hierarchySorts :+ refSort
 
     /** Duplicate function [[encoded]] that was derived from [[original]] into
      *  another function without the reified type parameters and an empty body.
@@ -1744,15 +2355,15 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
     val synthetic = context.functions
     // The definitions of conversions and codes may use more conversions and codes
     val sorts = exSyms.sorts.values ++ context.sorts
-    var convs = sortFunDefinitions(exSyms.functions.values ++ synthetic, Set.empty)(using context)
+    var convs = sortFunDefinitions(exSyms.functions.values ++ synthetic, OrderedSet.empty)(using context)
     var (codeSort, isOf) = codeDefinitions(exSyms.functions.values ++ synthetic ++ convs, sorts)(using context)
-    var more = sortFunDefinitions(Seq(isOf), convs.map(_.id).toSet)(using context)
+    var more = sortFunDefinitions(Seq(isOf), convs.map(_.id).toOrderedSet)(using context)
     while (more.nonEmpty) {
       convs ++= more
       val (newSort, newIsOf) = codeDefinitions(exSyms.functions.values ++ synthetic ++ convs, sorts)(using context)
       codeSort = newSort
       isOf = newIsOf
-      more = sortFunDefinitions(Seq(isOf), convs.map(_.id).toSet)(using context)
+      more = sortFunDefinitions(Seq(isOf), convs.map(_.id).toOrderedSet)(using context)
     }
     val newSymbols = exSyms
       .withFunctions(synthetic ++ convs :+ isOf)
@@ -1760,9 +2371,13 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
 
     // newSymbols.ensureWellFormed
 
-    val dependencies: Set[Identifier] =
-      (symbols.functions.keySet ++ symbols.sorts.keySet)
+    val dependencies: Set[Identifier] = {
+      val deps = (symbols.functions.keySet ++ symbols.sorts.keySet).flatMap(id => newSymbols.dependencies(id) + id)
+      // The invariants of the sorts of hierarchies (see `TransformerContext.hierarchyInvariants`)
+      deps ++ newSymbols.sorts.values.filter(sort => deps(sort.id))
+        .flatMap(_.flags.collect { case t.HasADTInvariant(id) if !deps(id) => id })
         .flatMap(id => newSymbols.dependencies(id) + id)
+    }
 
     val independentSymbols = t.NoSymbols
       .withFunctions(newSymbols.functions.values.toSeq.filter(fd => dependencies(fd.id)))
@@ -1773,7 +2388,7 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
     val constructors: Set[Identifier] = {
       import independentSymbols.{given, _}
 
-      var constructors: Set[Identifier] = Set.empty
+      var constructors: Set[Identifier] = OrderedSet.empty
       val traverser = new t.ConcreteStainlessSelfTreeTraverser {
         override def traverse(expr: t.Expr): Unit = expr match {
           case t.IsTyped(t.ADT(id, tps, es), t.ADTType(`refID`, _)) => constructors += id; super.traverse(expr)
@@ -1873,14 +2488,14 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
       case s: OOAllSummaries => (s.fnsSummary, s.sortsSummary, s.classesSummaries)
       case s: AllSummaries => (s.fnsSummary, s.sortsSummary, Seq.empty)
     }
-    val affectedFns = fns.collect { case FunctionSummary.Transformed(fid) => fid }.toSet
-    val affectedSorts = sorts.collect { case SortSummary.Transformed(sid) => sid }.toSet
-    ExtractionSummary.Leaf(TypeEncoding)(TypeEncoding.SummaryData(affectedFns, affectedSorts, classes.toSet))
+    val affectedFns = fns.collect { case FunctionSummary.Transformed(fid) => fid }.toOrderedSet
+    val affectedSorts = sorts.collect { case SortSummary.Transformed(sid) => sid }.toOrderedSet
+    ExtractionSummary.Leaf(TypeEncoding)(TypeEncoding.SummaryData(affectedFns, affectedSorts, classes.toOrderedSet))
   }
 }
 
 object TypeEncoding extends ExtractionPipelineCreator {
-  case class SummaryData(affectedFns: Set[Identifier] = Set.empty, affectedSorts: Set[Identifier] = Set.empty, classes: Set[Identifier] = Set.empty) {
+  case class SummaryData(affectedFns: Set[Identifier] = OrderedSet.empty, affectedSorts: Set[Identifier] = OrderedSet.empty, classes: Set[Identifier] = OrderedSet.empty) {
     def ++(other: SummaryData): SummaryData =
       SummaryData(affectedFns ++ other.affectedFns, affectedSorts ++ other.affectedSorts, classes ++ other.classes)
     def hasRun: Boolean = affectedFns.nonEmpty || affectedSorts.nonEmpty || classes.nonEmpty

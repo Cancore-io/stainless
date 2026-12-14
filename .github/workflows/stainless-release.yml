@@ -1,26 +1,26 @@
 name: Stainless Release
-# Triggered manually from the Actions UI (or `gh workflow run`), run from the
-# branch/commit you want to release (`damlaudit` in the Cancore fork). Given a version number,
-# it:
-#   1. Creates an annotated `vX.Y.Z` (or `vX.Y.Z-cancore.N`) tag on the current commit and pushes it.
-#      The tag is what `sbt-git`/`git describe` use as the version for the build
+# Triggered manually from the Actions UI (or `gh workflow run stainless-release.yml -f
+# version=v0.11.4-cancore.1 -f runner=github-hosted`), run from the branch/commit you want
+# to release (`damlaudit` in the Cancore fork). Given a version number, it:
+#   1. Creates an annotated `vX.Y.Z` (or `vX.Y.Z-cancore.N`) tag on the current commit, locally:
+#      the tag is what `sbt-git`/`git describe` use as the version for the build
 #      (the project is built with `git.useGitDescribe`).
-#   2. Builds the standalone and sbt-plugin archives.
-#   3. Publishes a GitHub release with auto-generated notes, the archives and
+#   2. Builds the standalone and sbt-plugin archives and computes `SHA256SUMS`.
+#   3. Pushes the tag once all release assets have been built.
+#   4. Publishes a GitHub release with auto-generated notes, the archives and
 #      their SHA256SUMS attached.
-#   4. When releasing from `main`, re-runs the documentation workflow so the
+#   5. When releasing from `main`, re-runs the documentation workflow so the
 #      published docs show the new version.
 #
-# Note: the tag is annotated but NOT GPG-signed; signing in CI would require
-# importing a GPG key from a secret.
+# Note: the tag is annotated but NOT GPG-signed.
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to release, with leading v: vX.Y.Z or a fork build vX.Y.Z-cancore.N (e.g. v0.10.3-cancore.2).'
+        description: 'Version to release, with leading v: vX.Y.Z or a fork build vX.Y.Z-cancore.N (e.g. v0.11.4-cancore.1).'
         required: true
       runner:
-        description: 'cancore-runners (org ARC pool) or personal (the dispatching operator''s self-hosted runner, e.g. nexus)'
+        description: 'cancore-runners (org ARC pool), personal (self-hosted), or github-hosted (ubuntu-latest, required for public fork)'
         type: choice
         default: cancore-runners
         options: [cancore-runners, personal, github-hosted]
@@ -29,8 +29,14 @@ permissions:
   contents: write # required to push the tag and create the release
   actions: write # required to trigger the documentation workflow
 
+# Never two publications at once
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   release:
+    name: Release ${{ inputs.version }}
     # The org pool is the ARC scale set `cancore-runners` (as in canton-contracts); no runner carries
     # `self-hosted, linux`, so jobs asking for it sat queued until GitHub cancelled them (CAN-3781).
     # personal: the dispatcher's own runners (labels self-hosted, personal, <login>), as in canton-contracts,
@@ -42,13 +48,13 @@ jobs:
       JAVA_OPTS: -Dsbt.io.implicit.relative.glob.conversion=allow -Xss512M -Xms1024M -XX:MaxRAMPercentage=70 -XX:MaxMetaspaceSize=2G -XX:+UseCodeCacheFlushing -XX:ReservedCodeCacheSize=768M
       JAVA_OPTS_TMP_DIR: /tmp/tmp_${{ github.run_id }}_${{ github.run_attempt }}
       GH_TOKEN: ${{ github.token }}
-      VERSION: ${{ github.event.inputs.version }}
+      TAG: ${{ inputs.version }}
     steps:
     - name: Checkout
       uses: actions/checkout@v7
       with:
         # Full history and tags are required for `git describe` to compute the
-        # version string the packaging scripts rely on.
+        # version string the build and the packaging scripts rely on.
         fetch-depth: 0
         fetch-tags: true
         submodules: recursive
@@ -59,25 +65,29 @@ jobs:
         missing=()
         for t in wget unzip zip; do command -v "$t" >/dev/null || missing+=("$t"); done
         [ "${#missing[@]}" -eq 0 ] || { sudo apt-get update -qq && sudo apt-get install -y -qq "${missing[@]}"; }
-    - name: Validate version
+    - name: Validate the version and tag the current commit
       run: |
         # vX.Y.Z, or vX.Y.Z-cancore.N for a Cancore fork build (CAN-3282).
-        if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-cancore\.[0-9]+)?$ ]]; then
-          echo "::error::Version must look like vX.Y.Z or vX.Y.Z-cancore.N (got '$VERSION')."
+        if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-cancore\.[0-9]+)?$ ]]; then
+          echo "::error::Version must look like vX.Y.Z or vX.Y.Z-cancore.N (got '$TAG')."
           exit 1
         fi
-        if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
-          echo "::error::Tag $VERSION already exists."
-          exit 1
+        if git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
+          # The tag of a previous run must be on this commit
+          tagged=$(git rev-list -n 1 "$TAG")
+          if [ "$tagged" != "$(git rev-parse HEAD)" ]; then
+            echo "::error::Tag $TAG already exists, on another commit ($tagged)"
+            exit 1
+          fi
+          echo "Tag $TAG already exists on this commit"
+        else
+          # Tag the checked-out commit as-is (no version bump / no commit). The tag
+          # is pushed once all release assets have been built.
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release $TAG"
         fi
-    - name: Tag the current commit and push the tag
-      run: |
-        git config user.name "github-actions[bot]"
-        git config user.email "github-actions[bot]@users.noreply.github.com"
-        # Tag the checked-out commit as-is (no version bump / no commit). The tag
-        # is what `sbt-git`/`git describe` use as the version for the build.
-        git tag -a "$VERSION" -m "Release $VERSION"
-        git push origin "refs/tags/$VERSION"
+        echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
     - name: Setup JDK
       uses: actions/setup-java@v6
       with:
@@ -86,13 +96,20 @@ jobs:
     - name: Setup sbt
       uses: sbt/setup-sbt@v1
       with:
-        sbt-runner-version: 1.10.1
+        sbt-runner-version: 1.13.1
     - name: Setup java options
       run: |
           echo "JAVA_OPTS=$JAVA_OPTS -Djava.io.tmpdir=$JAVA_OPTS_TMP_DIR" >> "$GITHUB_ENV" && \
           echo "SBT_OPTS=-Djava.io.tmpdir=$JAVA_OPTS_TMP_DIR --sbt-dir $JAVA_OPTS_TMP_DIR" >> "$GITHUB_ENV"
     - name: Creating temp folder
       run: rm -rf $JAVA_OPTS_TMP_DIR && mkdir -p $JAVA_OPTS_TMP_DIR && chmod 777 $JAVA_OPTS_TMP_DIR
+    - name: Check the version of the build
+      run: |
+        version=$(sbt -batch -no-colors "print stainless-library/version" | tail -n 1 | tr -d '[:space:]')
+        if [ "$version" != "$VERSION" ]; then
+          echo "::error::The build's version is $version instead of $VERSION (e.g. -SNAPSHOT when the working tree has changes)"
+          exit 1
+        fi
     - name: Build standalone archives
       run: ./bin/package-standalone.sh
     - name: Build sbt plugin archive
@@ -100,16 +117,24 @@ jobs:
     - name: Checksums
       # canton-contracts pins these hashes in install-prereqs.sh (CAN-3282).
       run: sha256sum stainless-dotty-standalone-*.zip sbt-stainless.zip > SHA256SUMS && cat SHA256SUMS
+    - name: Push the tag
+      run: git push origin "refs/tags/$TAG"
     - name: Create GitHub release
       run: |
-        # Let GitHub auto-generate the release notes from merged PRs, and attach
-        # the archives without renaming them.
-        gh release create "$VERSION" \
-          --title "$VERSION" \
+        assets=(stainless-dotty-standalone-*.zip sbt-stainless.zip SHA256SUMS)
+        if release=$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
+          if [[ "$release" == true ]]; then
+            gh release upload "$TAG" --clobber "${assets[@]}"
+            gh release edit "$TAG" --draft=false
+          fi
+          exit 0
+        fi
+        # gh uploads the assets to a draft before publishing the release.
+        gh release create "$TAG" \
+          --title "$TAG" \
           --generate-notes \
-          stainless-dotty-standalone-*.zip \
-          sbt-stainless.zip \
-          SHA256SUMS
+          --verify-tag \
+          "${assets[@]}"
     - name: Republish the documentation
       if: github.ref == 'refs/heads/main'
       # The tag pushed above uses GITHUB_TOKEN, which does not trigger other

@@ -4,10 +4,9 @@ package stainless
 
 import inox.utils.Position
 import inox.utils.ASCIIHelpers.*
-import io.circe.*
-import io.circe.syntax.*
 import stainless.extraction.*
-import stainless.utils.JsonConvertions.given
+import stainless.utils.JsonWriter
+import stainless.utils.JsonWriter.toJson
 
 case class ReportStats(total: Int, time: Long, valid: Int, validFromCache: Int, trivial: Int, invalid: Int, unknown: Int) {
   def +(more: ReportStats) = ReportStats(
@@ -52,7 +51,7 @@ case class RecordRow(
 trait AbstractReport[SelfType <: AbstractReport[SelfType]] { self: SelfType =>
   val name: String // The same name as the [[AbstractAnalysis]] this report was derived from.
 
-  def emitJson: Json
+  def emitJson: ujson.Value
 
   def stats: ReportStats
 
@@ -90,7 +89,7 @@ trait AbstractReport[SelfType <: AbstractReport[SelfType]] { self: SelfType =>
     val withSmtLibIds = records.exists(_.smtLibId.nonEmpty)
 
     // The names of the columns, when there are rows. The time and the resources have their unit:
-    // seconds, and millions of resource units (as `--z3-rlimit` and `--cvc5-rlimit` take them)
+    // seconds, and millions of resource units (as `--z3-rlimit`, `--cvc4-rlimit` and `--cvc5-rlimit` take them)
     val header = if (records.isEmpty) Seq() else {
       val extraSize = records.map(_.extra.size).max
       val names = Seq("position", "definition") ++ extraHeaders.padTo(extraSize, "").take(extraSize) ++ Seq("time (s)") ++
@@ -107,7 +106,7 @@ trait AbstractReport[SelfType <: AbstractReport[SelfType]] { self: SelfType =>
     })
   }
 
-  /** Resource units in millions, as `--z3-rlimit` and `--cvc5-rlimit` take them, rounded up so
+  /** Resource units in millions, as `--z3-rlimit`, `--cvc4-rlimit` and `--cvc5-rlimit` take them, rounded up so
     * that the value shown is enough as a limit. */
   private def formatResources(units: Long): String =
     (BigDecimal(units) / 1000000).setScale(2, BigDecimal.RoundingMode.CEILING).toString
@@ -163,8 +162,22 @@ trait AbstractReport[SelfType <: AbstractReport[SelfType]] { self: SelfType =>
     t ++= rows
     t += Separator
     t += Row(Seq(Cell(withColor(footer, color), spanning = width)))
+    for (line <- measureInferenceFooter) {
+      t += Row(Seq(Cell(withColor(line, color), spanning = width)))
+    }
 
     t
+  }
+
+  /** How many measures were inferred, and by which processors, e.g.
+    * `measures inferred: 3 (recursion: 1, relation (sum): 2)`. */
+  private def measureInferenceFooter: Option[String] = {
+    val mi = prepareExtractionSummaryData.measureInference
+    if (!mi.hasRun) None
+    else {
+      val byProcessor = mi.inferred.toSeq.sortBy(_._1).map { case (by, fds) => s"$by: ${fds.size}" }
+      Some(s"measures inferred: ${mi.count} (${byProcessor.mkString(", ")})")
+    }
   }
 
   private def emitSummary(ctx: inox.Context): String = {
@@ -398,7 +411,15 @@ trait AbstractReport[SelfType <: AbstractReport[SelfType]] { self: SelfType =>
               |${items.mkString("\n")}""".stripMargin)
     } else None
 
-    val all = Seq(aaStr, reStr, weStr, ieStr, teStr, ceStr).flatten
+    val miStr = if (sd.measureInference.hasRun) {
+      val items = sd.measureInference.inferred.toSeq.sortBy(_._1).flatMap { case (by, fds) =>
+        listedFns(s"-$by:", fds, indent + 2)
+      }
+      Some(s"""${indent.spaces}-Measure inference inferred the measures of the following functions:
+              |${items.mkString("\n")}""".stripMargin)
+    } else None
+
+    val all = Seq(aaStr, reStr, weStr, ieStr, teStr, ceStr, miStr).flatten
     if (all.isEmpty) None
     else Some(all.mkString("\n"))
   }
@@ -445,6 +466,7 @@ trait AbstractReport[SelfType <: AbstractReport[SelfType]] { self: SelfType =>
     imperativeElim: imperative.ImperativeCodeElimination.SummaryData = imperative.ImperativeCodeElimination.SummaryData(),
     typeEncoding: oo.TypeEncoding.SummaryData = oo.TypeEncoding.SummaryData(),
     chooseInjection: inlining.ChooseInjector.SummaryData = inlining.ChooseInjector.SummaryData(),
+    measureInference: stainless.termination.MeasureInference.SummaryData = stainless.termination.MeasureInference.SummaryData(),
   ) {
     def ++(other: SummaryData): SummaryData = SummaryData(
       constructsUsage ++ other.constructsUsage,
@@ -452,7 +474,8 @@ trait AbstractReport[SelfType <: AbstractReport[SelfType]] { self: SelfType =>
       retAndWhileTran ++ other.retAndWhileTran,
       imperativeElim ++ other.imperativeElim,
       typeEncoding ++ other.typeEncoding,
-      chooseInjection ++ other.chooseInjection
+      chooseInjection ++ other.chooseInjection,
+      measureInference ++ other.measureInference
     )
     def +(other: xlang.ConstructsUsage.SummaryData): SummaryData = copy(constructsUsage = constructsUsage ++ other)
     def +(other: imperative.AntiAliasing.SummaryData): SummaryData = copy(antiAliasing = antiAliasing ++ other)
@@ -460,6 +483,7 @@ trait AbstractReport[SelfType <: AbstractReport[SelfType]] { self: SelfType =>
     def +(other: imperative.ImperativeCodeElimination.SummaryData): SummaryData = copy(imperativeElim = imperativeElim ++ other)
     def +(other: oo.TypeEncoding.SummaryData): SummaryData = copy(typeEncoding = typeEncoding ++ other)
     def +(other: inlining.ChooseInjector.SummaryData): SummaryData = copy(chooseInjection = chooseInjection ++ other)
+    def +(other: stainless.termination.MeasureInference.SummaryData): SummaryData = copy(measureInference = measureInference ++ other)
   }
 
   private def prepareExtractionSummaryData: SummaryData = {
@@ -482,6 +506,9 @@ trait AbstractReport[SelfType <: AbstractReport[SelfType]] { self: SelfType =>
       case (acc, l@ExtractionSummary.Leaf(extraction.inlining.ChooseInjector)) =>
         acc + l.summary.asInstanceOf[extraction.inlining.ChooseInjector.SummaryData]
 
+      case (acc, l@ExtractionSummary.Leaf(stainless.termination.MeasureInference)) =>
+        acc + l.summary.asInstanceOf[stainless.termination.MeasureInference.SummaryData]
+
       case (acc, _) => acc
     }
   }
@@ -496,8 +523,8 @@ trait BuildableAbstractReport[Record <: AbstractReportHelper.Record,
                               SelfType <: BuildableAbstractReport[Record, SelfType]]
   extends AbstractReport[SelfType] { self: SelfType =>
 
-  protected val encoder: Encoder[Record]
-  given Encoder[Record] = encoder
+  protected val encoder: JsonWriter[Record]
+  given JsonWriter[Record] = encoder
 
   protected val results: Seq[Record]
   protected val sources: Set[Identifier]
@@ -515,7 +542,7 @@ trait BuildableAbstractReport[Record <: AbstractReportHelper.Record,
     sources & ids
   )
 
-  final override def emitJson: Json = (results, sources).asJson
+  final override def emitJson: ujson.Value = ujson.Arr(results.toJson, sources.toJson)
 }
 
 object AbstractReportHelper {
@@ -546,7 +573,7 @@ object AbstractReportHelper {
 
 class NoReport extends AbstractReport[NoReport] { // can't do this CRTP with object...
   override val name = "no-report"
-  override val emitJson = Json.arr()
+  override val emitJson = ujson.Arr()
   override val annotatedRows = Seq.empty
   override val extractionSummary = ExtractionSummary.NoSummary
   override val stats = ReportStats(0, 0, 0, 0, 0, 0, 0)

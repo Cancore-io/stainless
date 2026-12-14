@@ -4,6 +4,9 @@ package stainless
 package genc
 package phases
 
+import inox.collections.*
+
+
 import extraction._
 import extraction.throwing. { trees => tt }
 
@@ -27,8 +30,13 @@ class GhostElimination(override val s: tt.type, // to use `isExported` from `gen
     case _ => false
   }
 
+  /** Whether `flag` is kept in the generated symbols. Flags that only matter for verification are
+   *  dropped. In particular, the call of a `RequireWitness` is never evaluated: it may use ghost
+   *  functions, and the definitions it refers to must not be compiled to C.
+   */
   private def keepFlag(flag: s.Flag): Boolean =
     !flag.isInstanceOf[s.HasADTInvariant] &&
+    !flag.isInstanceOf[s.RequireWitness] &&
     flag != s.IsInvariant &&
     flag != s.InlineInvariant
 
@@ -151,7 +159,7 @@ class GhostElimination(override val s: tt.type, // to use `isExported` from `gen
   }
 
   def transform(symbols: s.Symbols): t.Symbols = {
-    val emptyEnv = Env(Map())
+    val emptyEnv = Env(OrderedMap())
     t.NoSymbols
       .withFunctions(symbols.functions.values.toSeq.filterNot(fd => fd.flags.contains(s.Ghost) || fd.flags.contains(s.IsInvariant)).map(transform(_, emptyEnv)))
       .withSorts(symbols.sorts.values.toSeq.map(transform(_, emptyEnv)))

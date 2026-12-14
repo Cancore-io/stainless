@@ -1,8 +1,10 @@
 package stainless
 package equivchk
 
+import inox.collections.*
+
+
 import inox.Context
-import io.circe.Json
 import stainless.extraction._
 import stainless.extraction.xlang.{trees => xt}
 import stainless.termination.MeasureInference
@@ -39,7 +41,7 @@ object optN extends inox.IntOptionDef("equivchk-n", EquivalenceChecker.defaultN,
 object optInitScore extends inox.IntOptionDef("equivchk-init-score", EquivalenceChecker.defaultInitScore, "<int>")
 object optInitWeights extends inox.OptionDef[Map[String, Int]] {
   val name = "equivchk-init-weights"
-  val default = Map.empty
+  val default = OrderedMap.empty
   val parser = s => {
     def tryParsePair(s: String): Option[(String, Int)] = {
       val ix = s.lastIndexOf(':')
@@ -58,7 +60,7 @@ object optInitWeights extends inox.OptionDef[Map[String, Int]] {
         case None => None
       }
     }
-    go(0, Map.empty)
+    go(0, OrderedMap.empty)
   }
   val usageRhs = "fn1:w1,fn2:w2,..."
 }
@@ -102,8 +104,6 @@ class EquivalenceCheckingRun private(override val component: EquivalenceChecking
   import component.{Analysis, Report}
   import extraction.given
 
-  override def parse(json: Json): Report = ???
-
   override def createPipeline = underlyingRun.createPipeline
   given givenDebugSection: DebugSectionEquivChk.type = DebugSectionEquivChk
 
@@ -124,7 +124,18 @@ class EquivalenceCheckingRun private(override val component: EquivalenceChecking
     extraction.utils.NamedPipeline("PartialEvaluation", PartialEvaluation(extraction.trees)) `andThen`
     extraction.completer(trees)
 
+  /** What the rounds of equivalence checking checked, see [[EquivalenceCheckingAnalysis]]. Rounds run
+    * one after the other, but their futures may complete on different threads. */
+  private class Checked {
+    private var records = Seq.empty[VerificationReport.Record]
+
+    def add(analysis: VerificationAnalysis): Unit = synchronized { records ++= analysis.toReport.results }
+
+    def get: Seq[VerificationReport.Record] = synchronized { records }
+  }
+
   override def apply(ids: Seq[Identifier], symbols: xt.Symbols): Future[Analysis] = {
+    val checked = new Checked
     val (traceSyms, traceSummary) = tracePrePipeline.extract(symbols)
     val (plainSyms, plainSummary) = tracePostPipeline.extract(traceSyms)
     val ec = EquivalenceChecker.tryCreate(trace.trees)(traceSyms) match {
@@ -135,17 +146,19 @@ class EquivalenceCheckingRun private(override val component: EquivalenceChecking
     val underlyingRun1 = new VerificationRun(pipeline)(using context.withOpts(stainless.termination.optCheckMeasures(stainless.utils.YesNoOnly.No),stainless.termination.optInferMeasures(false)))
     for {
       gen <- underlyingRun1.execute(toProcess, plainSyms, ExtractionSummary.Node(traceSummary, plainSummary))
+      _ = checked.add(gen)
       invalidVCsCands = counterExamples(gen).flatMap {
-        case (vc, ctex) => ec.reportUnsafe(gen.program)(gen, vc, ctex).getOrElse(Set.empty)
+        case (vc, ctex) => ec.reportUnsafe(gen.program)(gen, vc, ctex).getOrElse(OrderedSet.empty)
       }.toSeq.distinct
-      unknownsSafetyCands = unknowns(gen).flatMap(ec.reportUnknown(gen.program)(gen, _).getOrElse(Set.empty)).toSeq.distinct
+      unknownsSafetyCands = unknowns(gen).flatMap(ec.reportUnknown(gen.program)(gen, _).getOrElse(OrderedSet.empty)).toSeq.distinct
       _ = debugInvalidVCsCandidates(invalidVCsCands)
       _ = debugUnknownsSafetyCandidates(unknownsSafetyCands)
-      trRes <- equivCheck(ec)
-    } yield buildAnalysis(ec)(ids, gen, trRes)
+      trRes <- equivCheck(ec, checked)
+    } yield buildAnalysis(ec)(ids, gen, trRes, checked)
   }
 
-  private def buildAnalysis(ec: EquivalenceChecker)(ids: Seq[Identifier], general: VerificationAnalysis, trRes: ec.Results): EquivalenceCheckingAnalysis = {
+  private def buildAnalysis(ec: EquivalenceChecker)(ids: Seq[Identifier], general: VerificationAnalysis, trRes: ec.Results,
+                            checked: Checked): EquivalenceCheckingAnalysis = {
     val genRecors = general.toReport.results.map { verifRecord =>
       Record(verifRecord.id, verifRecord.pos, verifRecord.time, Status.Verification(verifRecord.status), verifRecord.solverName, verifRecord.kind, verifRecord.derivedFrom)
     }
@@ -191,10 +204,10 @@ class EquivalenceCheckingRun private(override val component: EquivalenceChecking
     }
 
     val allRecords = genRecors ++ valid ++ unsafe ++ unequiv ++ wrgs ++ unknwsSafety ++ unknwsEquiv
-    new EquivalenceCheckingAnalysis(ids.toSet, allRecords, general.extractionSummary)
+    new EquivalenceCheckingAnalysis(ids.toOrderedSet, allRecords, general.extractionSummary, checked.get)
   }
 
-  private def equivCheck(ec: EquivalenceChecker): Future[ec.Results] = {
+  private def equivCheck(ec: EquivalenceChecker, checked: Checked): Future[ec.Results] = {
     class Identity(override val s: ec.trees.type, override val t: trace.trees.type) extends transformers.ConcreteTreeTransformer(s, t)
     val identity = new Identity(ec.trees, trace.trees)
 
@@ -228,6 +241,7 @@ class EquivalenceCheckingRun private(override val component: EquivalenceChecking
       val plainSyms = tracePostPipeline.extract(syms)._1
       underlyingRun.execute(generated.map(_.id), plainSyms, ExtractionSummary.NoSummary)
         .flatMap { analysis =>
+          checked.add(analysis)
           val concl = ec.concludeRound(analysis)
           concl match {
             case ec.RoundConclusion.NextRound(cand, model, strat, prunedSubFnsPairs) =>
@@ -249,7 +263,7 @@ class EquivalenceCheckingRun private(override val component: EquivalenceChecking
     analysis.vrs.collect {
       case (vc, VCResult(VCStatus.Invalid(VCStatus.CounterExample(model)), _, _, _, _)) =>
         vc -> model
-    }.toMap
+    }.toOrderedMap
   }
 
   private def unknowns(analysis: VerificationAnalysis) = {
@@ -388,25 +402,25 @@ class EquivalenceCheckingRun private(override val component: EquivalenceChecking
   }
 
   private def dumpResultsJson(out: File, ec: EquivalenceChecker)(res: ec.Results): Unit = {
-    def ctexJson(ctex: ec.Ctex): Json = {
-      val args = Json.fromFields(ctex.mapping.map { case (vd, expr) => vd.id.name -> Json.fromString(expr.toString) })
-      Json.fromFields(
+    def ctexJson(ctex: ec.Ctex): ujson.Value = {
+      val args = ujson.Obj.from(ctex.mapping.map { case (vd, expr) => vd.id.name -> ujson.Str(expr.toString) })
+      ujson.Obj.from(
         Seq("args" -> args) ++
         ctex.eval.map(ev => Seq(
-          "expected" -> Json.fromString(ev.expected.toString),
-          "got" -> Json.fromString(ev.got.toString)
+          "expected" -> ujson.Str(ev.expected.toString),
+          "got" -> ujson.Str(ev.got.toString)
         )).getOrElse(Seq.empty)
       )
     }
 
-    def unsafeCtexJson(data: ec.UnsafeCtex): Json = Json.fromFields(Seq(
-      "kind" -> Json.fromString(data.kind.name),
-      "position" -> Json.fromString(s"${data.pos.line}:${data.pos.col}"),
-      "ctex" -> data.ctex.map(mapping => ctexJson(ec.Ctex(mapping, None))).getOrElse(Json.Null)
+    def unsafeCtexJson(data: ec.UnsafeCtex): ujson.Value = ujson.Obj.from(Seq(
+      "kind" -> ujson.Str(data.kind.name),
+      "position" -> ujson.Str(s"${data.pos.line}:${data.pos.col}"),
+      "ctex" -> data.ctex.map(mapping => ctexJson(ec.Ctex(mapping, None))).getOrElse(ujson.Null)
     ))
-    def unknownVCJson(data: ec.UnknownSafetyVC): Json = Json.fromFields(Seq(
-      "kind" -> Json.fromString(data.kind.name),
-      "position" -> Json.fromString(s"${data.pos.line}:${data.pos.col}"),
+    def unknownVCJson(data: ec.UnknownSafetyVC): ujson.Value = ujson.Obj.from(Seq(
+      "kind" -> ujson.Str(data.kind.name),
+      "position" -> ujson.Str(s"${data.pos.line}:${data.pos.col}"),
     ))
 
     val equivs = res.equiv.map { case (m, l) => m.fullName -> l.map(_.fullName).toSeq.sorted }
@@ -416,44 +430,44 @@ class EquivalenceCheckingRun private(override val component: EquivalenceChecking
     val weights = res.weights.map { case (mod, w) => mod.fullName -> w }.toSeq
       .sortBy { case (mod, w) => (-w, mod) }
 
-    val json = Json.fromFields(Seq(
-      "equivalent" -> Json.fromValues(equivs.map { case (m, l) =>
-        Json.fromFields(Seq(
-          "model" -> Json.fromString(m),
-          "functions" -> Json.fromValues(l.map(Json.fromString))
+    val json = ujson.Obj.from(Seq(
+      "equivalent" -> ujson.Arr.from(equivs.map { case (m, l) =>
+        ujson.Obj.from(Seq(
+          "model" -> ujson.Str(m),
+          "functions" -> ujson.Arr.from(l.map(ujson.Str(_)))
         ))
       }),
-      "unequivalent" -> Json.fromValues(res.unequivalent.toSeq.sortBy(_._1).map { case (cand, data) =>
-        Json.fromFields(Seq(
-          "function" -> Json.fromString(cand.fullName),
-          "ctexs" -> Json.fromValues(data.ctexs.map(ctexJson))
+      "unequivalent" -> ujson.Arr.from(res.unequivalent.toSeq.sortBy(_._1).map { case (cand, data) =>
+        ujson.Obj.from(Seq(
+          "function" -> ujson.Str(cand.fullName),
+          "ctexs" -> ujson.Arr.from(data.ctexs.map(ctexJson))
         ))
       }),
-      "unsafe" -> Json.fromValues(res.unsafe.toSeq.sortBy(_._1).map { case (cand, data) =>
-        Json.fromFields(Seq(
-          "function" -> Json.fromString(cand.fullName),
-          "self" -> Json.fromValues(data.self.map(unsafeCtexJson)),
-          "auxiliaries" -> Json.fromFields(
+      "unsafe" -> ujson.Arr.from(res.unsafe.toSeq.sortBy(_._1).map { case (cand, data) =>
+        ujson.Obj.from(Seq(
+          "function" -> ujson.Str(cand.fullName),
+          "self" -> ujson.Arr.from(data.self.map(unsafeCtexJson)),
+          "auxiliaries" -> ujson.Obj.from(
             data.auxiliaries.toSeq.map { case (aux, ctexs) =>
-              aux.fullName -> Json.fromValues(ctexs.map(unsafeCtexJson))
+              aux.fullName -> ujson.Arr.from(ctexs.map(unsafeCtexJson))
             }.sortBy(_._1)
           )
         ))
       }),
-      "unknownSafety" -> Json.fromValues(res.unknownsSafety.toSeq.sortBy(_._1).map { case (cand, data) =>
-        Json.fromFields(Seq(
-          "function" -> Json.fromString(cand.fullName),
-          "self" -> Json.fromValues(data.self.map(unknownVCJson)),
-          "auxiliaries" -> Json.fromFields(
+      "unknownSafety" -> ujson.Arr.from(res.unknownsSafety.toSeq.sortBy(_._1).map { case (cand, data) =>
+        ujson.Obj.from(Seq(
+          "function" -> ujson.Str(cand.fullName),
+          "self" -> ujson.Arr.from(data.self.map(unknownVCJson)),
+          "auxiliaries" -> ujson.Obj.from(
             data.auxiliaries.toSeq.map { case (aux, ctexs) =>
-              aux.fullName -> Json.fromValues(ctexs.map(unknownVCJson))
+              aux.fullName -> ujson.Arr.from(ctexs.map(unknownVCJson))
             }.sortBy(_._1)
           )
         ))
       }),
-      "unknownEquivalence" -> Json.fromValues(unknownsEquiv.sorted.map(Json.fromString)),
-      "wrong" -> Json.fromValues(wrongs.sorted.map(Json.fromString)),
-      "weights" -> Json.fromFields(weights.map { case (mod, w) => mod -> Json.fromInt(w) })
+      "unknownEquivalence" -> ujson.Arr.from(unknownsEquiv.sorted.map(ujson.Str(_))),
+      "wrong" -> ujson.Arr.from(wrongs.sorted.map(ujson.Str(_))),
+      "weights" -> ujson.Obj.from(weights.map { case (mod, w) => mod -> ujson.Num(w) })
     ))
     JsonUtils.writeFile(out, json)
   }

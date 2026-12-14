@@ -4,6 +4,9 @@ package stainless
 package extraction
 package methods
 
+import inox.collections.*
+
+
 trait Trees extends throwing.Trees { self =>
 
   override protected def unapplyScrut(scrut: Expr, up: UnapplyPattern)(using s: Symbols): Expr =
@@ -23,6 +26,18 @@ trait Trees extends throwing.Trees { self =>
   /** $encodingof `this` */
   case class This(ct: ClassType) extends Expr with Terminal {
     def getTpe(stripRefinements: Boolean)(using Symbols): Type = ct.getTpe(stripRefinements)
+  }
+
+  // Field types may refer to `this`, as in `{ x: C | x.outer eq this.outer }` (see `xlang.MemberClasses`)
+  override protected def fieldType(expr: Expr, ct: ClassType, vd: ValDef)(using Symbols): Type = {
+    val tpe = super.fieldType(expr, ct, vd)
+    if (!typeOps.exists { case RefinementType(_, pred) => exprOps.exists { case _: This => true case _ => false } (pred) case _ => false } (tpe)) tpe
+    else new ConcreteSelfTreeTransformer {
+      override def transform(e: Expr): Expr = e match {
+        case _: This => expr
+        case _ => super.transform(e)
+      }
+    }.transform(tpe)
   }
 
   /** $encodingof `super` */
@@ -92,6 +107,15 @@ trait Trees extends throwing.Trees { self =>
     protected val symbols: this.type
     import symbols.given
 
+    // The methods of each class, in the order of `functions`. Many phases ask for the methods of
+    // every class, so filtering all the functions on each call took time quadratic in the program.
+    private lazy val methodsMap: Map[Identifier, Seq[SymbolIdentifier]] =
+      functions.values.toSeq
+        .flatMap(fd => fd.flags.collect { case IsMethodOf(id) => id -> fd.id.asInstanceOf[SymbolIdentifier] })
+        .orderedGroupMap(_._1)(_._2)
+
+    private[methods] def methodsOf(id: Identifier): Seq[SymbolIdentifier] = methodsMap.getOrElse(id, Seq.empty)
+
     override protected def ensureWellFormedFunction(fd: FunDef): Unit = {
       val res = fd.getClassDef.fold(fd) { cd =>
         val it = new InstantiateThis(cd.typed.toType)
@@ -106,7 +130,7 @@ trait Trees extends throwing.Trees { self =>
 
       val methods = cd.methods.map(getFunction)
       val fds = methods.filter(fd => !fd.getFieldDefPosition.isEmpty && fd.isField(isLazy = false))
-      val fids = fds.map(_.id).toSet
+      val fids = fds.map(_.id).toOrderedSet
 
       for (fd <- fds) {
         val fid = fd.id
@@ -143,29 +167,7 @@ trait Trees extends throwing.Trees { self =>
         }(fd.fullBody)
       }
 
-      // Check that abstract methods are overridden by a method, a lazy val, or a constructor parameter (but not by a val)
-      if (!cd.isAbstract) {
-        val remainingAbstract = (cd +: cd.ancestors.map(_.cd)).reverse.foldLeft(Set.empty[Symbol]) {
-          case (abstractSymbols, acd) =>
-            val concreteSymbols = acd.methods
-              .map(id => id.symbol -> getFunction(id))
-              .filter { case (_, fd) => !fd.isAbstract }
-              // fd.getFieldDefPosition is empty for lazy val's, non-empty for val's
-              .filter { case (_, fd) =>
-                (!fd.isAccessor || fd.isAccessorOfParam(acd)) && fd.getFieldDefPosition.isEmpty
-              }
-              .map(_._1).toSet
-            val newAbstractSymbols = acd.methods.filter(id => getFunction(id).isAbstract).map(_.symbol).toSet
-            abstractSymbols -- concreteSymbols ++ newAbstractSymbols
-        }
-
-        if (remainingAbstract.nonEmpty) {
-          throw NotWellFormedException(cd,
-            Some("abstract methods " + remainingAbstract.map(_.name).toList.sorted.mkString(", ") + " were not overridden by a method, a lazy val, or a constructor parameter"))
-        }
-      }
-
-      val ancestors = cd.ancestors(using this).map(cd => cd.id -> cd).toMap
+      val ancestors = cd.ancestors(using this).map(cd => cd.id -> cd).toOrderedMap
 
       // Check that type members overrides are well-typed
       cd.typeMembers.foreach { id =>
@@ -220,7 +222,7 @@ trait Trees extends throwing.Trees { self =>
           // Also instantiates the type parameters of the classes enclosing `acd`, if it is a member class
           val asubst = memberTypeSubst(This(cd.typed.toType)) ++ acd.tpSubst
 
-          val tpSubst = (fd.typeArgs zip sfd.typeArgs).toMap
+          val tpSubst = (fd.typeArgs zip sfd.typeArgs).toOrderedMap
 
           (fd.typeArgs zip sfd.typeArgs).foreach { case (tp, stp) =>
             val TypeBounds(lo, hi, _) = tp.bounds
@@ -264,6 +266,16 @@ trait Trees extends throwing.Trees { self =>
   case class IsMethodOf(id: Identifier) extends Flag("method", Seq(id))
 
   case object ValueClass extends Flag("valueClass", Seq.empty)
+
+  /** Marks a type parameter, abstract type member or class whose values are never compared with `==`. A type
+    * parameter or type member may then be instantiated or defined with a type that has no well-defined equality,
+    * such as `Any`. See [[EqualityCheck]]. */
+  case object NoEq extends Flag("noeq", Seq.empty)
+
+  override def extractFlag(name: String, args: Seq[Expr]): Flag = (name, args) match {
+    case ("noeq", Seq()) => NoEq
+    case _ => super.extractFlag(name, args)
+  }
   case class FieldDefPosition(i: Int) extends Flag("fieldDefPosition", Seq(i))
 
   implicit class ClassDefWrapper(cd: ClassDef) {
@@ -273,11 +285,7 @@ trait Trees extends throwing.Trees { self =>
     def isGhost: Boolean = cd.flags contains Ghost
     def isValueClass: Boolean = cd.flags contains ValueClass
 
-    def methods(using s: Symbols): Seq[SymbolIdentifier] = {
-      s.functions.values
-        .filter(_.flags contains IsMethodOf(cd.id))
-        .map(_.id.asInstanceOf[SymbolIdentifier]).toSeq
-    }
+    def methods(using s: Symbols): Seq[SymbolIdentifier] = s.methodsOf(cd.id)
 
     def invariant(using s: Symbols): Option[FunDef] = {
       methods map s.functions find (_.flags contains IsInvariant)
@@ -337,7 +345,7 @@ trait Trees extends throwing.Trees { self =>
     def isLibrary: Boolean = fd.flags contains Library
   }
 
-  override def getDeconstructor(that: inox.ast.Trees): inox.ast.TreeDeconstructor { val s: self.type; val t: that.type } = that match {
+  override protected def getDeconstructor(that: inox.ast.Trees): inox.ast.TreeDeconstructor { val s: self.type; val t: that.type } = that match {
     case tree: (Trees & that.type) => // The `& that.type` trick allows to convince scala that `tree` and `that` are actually equal...
       class DeconstructorImpl(override val s: self.type, override val t: tree.type & that.type) extends ConcreteTreeDeconstructor(s, t)
       new DeconstructorImpl(self, tree)
@@ -357,11 +365,11 @@ class ExprOps(override val trees: Trees) extends throwing.ExprOps(trees) {
   /** Freshen the type parameters, fields, methods and type members of the given [[ClassDef]]. */
   def freshenClass(enclosingFn: FunDef, cd: ClassDef, methods: Seq[FunDef], typeMembers: Seq[TypeDef]): (FunDef, ClassDef, Seq[FunDef], Seq[TypeDef]) = {
     val typeArgs = freshenTypeParams(cd.typeArgs)
-    val tpSubst = (cd.typeArgs zip typeArgs).toMap
+    val tpSubst = (cd.typeArgs zip typeArgs).toOrderedMap
 
     val (fieldSubst, fields) = cd.fields
       .map(vd => vd.copy(tpe = typeOps.instantiateType(vd.tpe, tpSubst)))
-      .foldLeft((Map[Identifier, ValDef](), Seq[ValDef]())) { case ((paramSubst, params), vd) =>
+      .foldLeft((OrderedMap[Identifier, ValDef](), Seq[ValDef]())) { case ((paramSubst, params), vd) =>
         val nvd = ValDef(vd.id.freshen, vd.tpe, vd.flags).copiedFrom(vd)
         (paramSubst + (vd.id -> nvd), params :+ nvd)
       }
@@ -468,6 +476,7 @@ trait TreeDeconstructor extends throwing.TreeDeconstructor {
     case s.IsMethodOf(id) => (Seq(id), Seq(), Seq(), (ids, _, _) => t.IsMethodOf(ids.head))
     case s.IsAccessor(id) => (id.toSeq, Seq(), Seq(), (ids, _, _) => t.IsAccessor(ids.headOption))
     case s.ValueClass => (Seq(), Seq(), Seq(), (_, _, _) => t.ValueClass)
+    case s.NoEq => (Seq(), Seq(), Seq(), (_, _, _) => t.NoEq)
     case s.FieldDefPosition(i) => (Seq(), Seq(), Seq(), (_, _, _) => t.FieldDefPosition(i))
     case _ => super.deconstruct(f)
   }

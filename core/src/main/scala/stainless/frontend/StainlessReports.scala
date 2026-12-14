@@ -3,8 +3,8 @@
 package stainless
 package frontend
 
-import io.circe._
-import io.circe.syntax._
+import inox.collections.*
+
 import stainless.extraction.ExtractionSummary
 
 trait StainlessReports {
@@ -20,7 +20,7 @@ trait StainlessReports {
     }
 
     override def ~(other: Report): Report = Report(
-      (reports ++ other.reports).groupBy(_.run).map {
+      (reports ++ other.reports).orderedGroupBy(_.run).map {
         case (run, reports) => RunReport(run)(reports.map(_.report.asInstanceOf[run.component.Report]) reduce (_ ~ _))
       }.toSeq
     )
@@ -31,7 +31,7 @@ trait StainlessReports {
     // most columns (the other reports only have a status)
     override def extraHeaders = reports.map(_.report.extraHeaders).maxByOption(_.size).getOrElse(Seq.empty)
 
-    override def emitJson = reports.map(rr => rr.run.component.name -> rr.report.emitJson).asJson
+    override def emitJson = ujson.Arr.from(reports.map(rr => ujson.Arr(ujson.Str(rr.run.component.name), rr.report.emitJson)))
 
     override def filter(ids: Set[Identifier]): Report =
       Report(reports.map(rr => RunReport(rr.run)(rr.report `filter` ids)))

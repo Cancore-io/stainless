@@ -3,8 +3,9 @@
 package stainless
 package evaluators
 
+import inox.collections.*
+
 import inox.evaluators.EvaluationResults.{EvaluatorError, RuntimeError, Successful}
-import io.circe.*
 import stainless.extraction.ExtractionSummary
 
 import scala.concurrent.Future
@@ -64,8 +65,6 @@ class EvaluatorRun private(override val component: EvaluatorComponent.type,
   import trees._
   import component.{Report, Analysis}
   import EvaluatorRun._
-
-  override def parse(json: Json): Report = EvaluatorReport.parse(json)
 
   private given givenDebugSection: DebugSectionEvaluator.type = DebugSectionEvaluator
 
@@ -180,7 +179,7 @@ class EvaluatorRun private(override val component: EvaluatorComponent.type,
 
     Future.successful(new EvaluatorAnalysis {
       override val program = p
-      override val sources = functions.toSet
+      override val sources = functions.toOrderedSet
       override val results = functions map (id => processFunction(symbols.getFunction(id)))
       override val extractionSummary = exSummary
     })

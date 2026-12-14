@@ -1,0 +1,50 @@
+name: Lint
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scalafix:
+    name: Scalafix
+    runs-on: ubuntu-latest
+    env:
+      # Scalafix's dependencies include a version range (gson, through lsp4j), whose list of versions
+      # coursier fetches again when the cached one is a day old, even when every jar is cached: keep it
+      COURSIER_TTL: Inf
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        submodules: recursive
+    - name: Setup JDK
+      uses: actions/setup-java@v6
+      with:
+        distribution: temurin
+        java-version: 25
+    - name: Install sbt
+      # The launcher of the build's sbt version, which runs sbt with the options that JDK 25 needs
+      run: |
+        version=$(sed -n 's/^sbt\.version=//p' project/build.properties)
+        wget -q "https://github.com/sbt/sbt/releases/download/v$version/sbt-$version.tgz" -O - | tar xz -C "$RUNNER_TEMP"
+        echo "$RUNNER_TEMP/sbt/bin" >> "$GITHUB_PATH"
+    - name: Fetch sbt dependencies
+      uses: ./.github/actions/sbt-dependencies
+      with:
+        key: lint
+        # with the Scalafix CLI and the library it compiles the rules against, which `scalafix` would
+        # otherwise download on each run
+        sbt-args: stainless-core/update stainless-dotty/update scalafixFetch
+    # The rules of .scalafix.conf, such as Inox's NoHashCollections: the sets and maps that iterate in
+    # the order of the hash codes of their elements make each run depend on the global ids of identifiers
+    - name: Check the rules of Scalafix
+      # Offline, so that a dependency missing from the step above fails the check right away, rather
+      # than being downloaded from Maven Central on each run
+      env:
+        COURSIER_MODE: offline
+      run: sbt -batch "stainless-core/scalafix --check" "stainless-dotty/scalafix --check"

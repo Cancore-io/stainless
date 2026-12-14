@@ -1,12 +1,6 @@
 name: Stainless CI
 on:
   workflow_dispatch:
-    inputs:
-      runner:
-        description: 'pool = the CI pool; personal = your own runner (gitops tools/personal-runner)'
-        type: choice
-        options: [pool, personal]
-        default: pool
   pull_request:
   push:
     branches:
@@ -23,63 +17,114 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  tests:
-    # A job takes about 10 minutes. Without this limit, a test that hangs keeps a runner
-    # busy until GitHub cancels the job, after 6 hours.
-    timeout-minutes: 45
-    runs-on: ${{ inputs.runner == 'personal' && fromJSON(format('["self-hosted","personal","{0}"]', github.triggering_actor)) || fromJSON('{"labels":["self-hosted","linux"]}') }}
-    env:
-      # Java options, read by the sbt launcher and the Stainless launcher scripts
-      JAVA_OPTS: -Dsbt.io.implicit.relative.glob.conversion=allow -Xss512M -Xms1024M -Xmx12G -XX:MaxMetaspaceSize=2G -XX:+UseCodeCacheFlushing -XX:ReservedCodeCacheSize=768M
-      JAVA_OPTS_TMP_DIR: /tmp/tmp_${{ github.run_id }}_${{ github.run_attempt }}
+  # Decides how to test: whether the tests may reuse the VCs proven valid by the nightly run (see
+  # the vc-cache-mode action), and, on main/damlaudit, whether a passing run of the merged pull
+  # request already tested the same Git tree. One job, whose steps are skipped rather than the job
+  # itself, so that no skipped check shows in the checks list.
+  prepare:
+    name: Prepare the tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      vc-cache: ${{ steps.mode.outputs.mode }}
+      reused-run: ${{ steps.lookup.outputs.run-id }}
     steps:
-    - name: Checkout
-      uses: actions/checkout@v7
+    - uses: actions/checkout@v7
       with:
-        persist-credentials: false
-        submodules: recursive
-    - name: Setup JDK
-      uses: actions/setup-java@v6
-      with:
-        distribution: temurin
-        java-version: '27'
-    - name: Setup java options
-      # The runners share one machine, with each other and with its users. Without
-      # -XX:ActiveProcessorCount, each JVM sizes its GC threads, its JIT threads and its default
-      # thread pools for all the processors of the machine. The option replaces the number of
-      # processors that the JVM detects, even with a larger one, hence the minimum with nproc.
-      run: |
-          PROCESSORS=$(( $(nproc) < 16 ? $(nproc) : 16 )) && \
-          echo "JAVA_OPTS=$JAVA_OPTS -XX:ActiveProcessorCount=$PROCESSORS -Djava.io.tmpdir=$JAVA_OPTS_TMP_DIR" >> "$GITHUB_ENV" && \
-          echo "SBT_OPTS=-Djava.io.tmpdir=$JAVA_OPTS_TMP_DIR --sbt-dir $JAVA_OPTS_TMP_DIR --ivy $JAVA_OPTS_TMP_DIR/ivy2" >> "$GITHUB_ENV"
-    - name: Creating temp folder
-      run: rm -rf $JAVA_OPTS_TMP_DIR && mkdir -p $JAVA_OPTS_TMP_DIR && chmod 777 $JAVA_OPTS_TMP_DIR
-    - name: Install solvers
-      uses: ./.github/actions/install-solvers
-    - name: Build and Package
-      run: ./stainless-ci.sh --build-only && echo "PATH=./frontends/dotty/target/universal/stage/bin:$PATH" >> "$GITHUB_ENV"
-    - name: Run Tests and Integration Tests
-      run: ./stainless-ci.sh --skip-build --skip-bolts --skip-sbt-plugin
-    - name: Sbt Plugin Tests
-      run: ./stainless-ci.sh --skip-build --skip-tests --skip-bolts
-    - name: Collect JUnit reports
-      if: always()
+        sparse-checkout: .github/actions
+    - id: mode
+      uses: ./.github/actions/vc-cache-mode
+    - id: lookup
+      name: Look for a passing PR run of the same tree
+      if: ${{ !cancelled() && github.event_name == 'push' }}
+      # A failed lookup only means that the tests run
       continue-on-error: true
-      timeout-minutes: 5
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
-        mkdir -p rp-reports
-        { echo '<testsuites>'; find . -path '*/target/test-reports/*.xml' -not -path './rp-reports/*' -exec sed '/^<?xml/d' {} +; echo '</testsuites>'; } > rp-reports/stainless-tests.xml
-    - name: Upload reports for ReportPortal
-      if: always()
+        repo="repos/$GITHUB_REPOSITORY"
+        pr=$(gh api --paginate "$repo/commits/$GITHUB_SHA/pulls" |
+          jq -cs --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
+            [.[][] | select(.merged_at != null and .merge_commit_sha == $sha
+              and (.base.ref == "main" or .base.ref == "damlaudit") and .base.repo.full_name == $repo
+              and .head.repo.id != null) | {number, head_sha: .head.sha, head_repo_id: .head.repo.id}]
+            | if length == 1 then .[0] else empty end')
+        [[ -n "$pr" ]] || exit 0
+
+        number=$(jq -er '.number' <<< "$pr")
+        tree=$(gh api "$repo/git/commits/$GITHUB_SHA" --jq '.tree.sha')
+        [[ "$tree" =~ ^[0-9a-f]{40}$ ]] || exit 1
+        artifact="stainless-ci-passed-pr-$number-$tree"
+        runs=$(gh api --method GET --paginate "$repo/actions/artifacts" -f name="$artifact" \
+          --jq '.artifacts[] | select(.expired == false) | .workflow_run.id // empty')
+        [[ -n "$runs" ]] || exit 0
+
+        # GitHub can leave pull_requests empty on runs for fork PRs. In that
+        # case, match the PR artifact name and the run's head repository and SHA.
+        workflow=${GITHUB_WORKFLOW_REF#"$GITHUB_REPOSITORY/"}
+        while IFS= read -r run; do
+          match=$(gh api "$repo/actions/runs/$run" |
+            jq -r --argjson pr "$pr" --arg workflow "${workflow%@*}" '
+              select((.path | split("@")[0]) == $workflow and .event == "pull_request"
+                and .status == "completed" and .conclusion == "success"
+                and .head_sha == $pr.head_sha and .head_repository.id == $pr.head_repo_id
+                and ((.pull_requests | length) == 0
+                  or any(.pull_requests[]; .number == $pr.number))) | .id // empty')
+          if [[ -n "$match" ]]; then
+            echo "run-id=$match" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        done <<< "$runs"
+
+  tests:
+    needs: prepare
+    if: ${{ !cancelled() && needs.prepare.outputs.reused-run == '' }}
+    uses: ./.github/workflows/stainless-tests.yml
+    with:
+      vc-cache: ${{ needs.prepare.outputs.vc-cache || 'off' }}
+      # The benchmarks tagged slow run in Stainless Nightly instead (see Budgets.scala), except
+      # those with Princess, which the VC cache makes fast
+      java-opts: -Dskip-tags=slow,-princess
+
+  # Preserve the check required by branch protection. Require a fresh pass or
+  # a passing PR run verified for the tree that reached main/damlaudit.
+  status:
+    name: tests (JDK 25)
+    needs: [prepare, tests]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+    - name: Report the test result
+      env:
+        RESULT: ${{ needs.tests.result }}
+        REUSED_RUN: ${{ needs.prepare.outputs.reused-run }}
+      run: |
+        if [[ "$RESULT" == skipped && -n "$REUSED_RUN" ]]; then
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$REUSED_RUN"
+          echo "Reused the successful PR run at $url for the same Git tree."
+          printf 'Reused [PR CI run %s](%s) for the same Git tree.\n' "$REUSED_RUN" "$url" >> "$GITHUB_STEP_SUMMARY"
+        elif [[ "$RESULT" != success ]]; then
+          echo "The tests ended with: $RESULT"
+          exit 1
+        fi
+    - name: Record the tree tested by the PR
+      id: record
+      if: github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'damlaudit') && needs.tests.outputs.stainless-tree != ''
       continue-on-error: true
-      timeout-minutes: 5
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      env:
+        TREE: ${{ needs.tests.outputs.stainless-tree }}
+      run: printf '%s\n' "$TREE" > "$RUNNER_TEMP/stainless-ci-passed-tree"
+    - name: Upload the passing PR record
+      if: steps.record.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
       with:
-        name: rp-reports
-        path: rp-reports/
-        if-no-files-found: ignore
-        retention-days: 7
-    - name: Clean up
-      # Even after a failure, a timeout or a cancellation, so that jobs don't fill the runners' disk
-      if: always()
-      run: rm -rf $JAVA_OPTS_TMP_DIR
+        name: stainless-ci-passed-pr-${{ github.event.pull_request.number }}-${{ needs.tests.outputs.stainless-tree }}
+        path: ${{ runner.temp }}/stainless-ci-passed-tree
+        overwrite: true
+        if-no-files-found: error

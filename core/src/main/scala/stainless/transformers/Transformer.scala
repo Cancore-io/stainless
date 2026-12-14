@@ -3,15 +3,13 @@
 package stainless
 package transformers
 
-import inox.transformers.TransformerOp
-
 trait Transformer extends inox.transformers.Transformer { self =>
   val s: ast.Trees
   val t: ast.Trees
 
   // required override to get access to the pattern deconstructor
   override lazy val deconstructor: ast.TreeDeconstructor { val s: self.s.type; val t: self.t.type } = {
-    s.getDeconstructor(t).asInstanceOf[ast.TreeDeconstructor { val s: self.s.type; val t: self.t.type }]
+    s.deconstructorTo(t).asInstanceOf[ast.TreeDeconstructor { val s: self.s.type; val t: self.t.type }]
   }
 
   def transformCase(cse: s.MatchCase, env: Env): t.MatchCase = {
@@ -114,11 +112,3 @@ trait TreeTransformer extends DefinitionTransformer with inox.transformers.TreeT
 }
 
 class ConcreteTreeTransformer(override val s: ast.Trees, override val t: ast.Trees) extends TreeTransformer
-
-trait TransformerWithPatternOp extends Transformer {
-  private val op = new TransformerOp[s.Pattern, Env, t.Pattern](transform(_, _), super.transform(_, _))
-
-  protected val patternOp: (s.Pattern, Env, TransformerOp[s.Pattern, Env, t.Pattern]) => t.Pattern
-
-  override def transform(pat: s.Pattern, env: Env): t.Pattern = patternOp(pat, env, op)
-}

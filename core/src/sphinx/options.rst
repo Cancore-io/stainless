@@ -164,10 +164,11 @@ These options are available to all Stainless components:
   repair one function (in sec.) When using the ``--eval`` component, one
   should use ``--max-calls`` instead.
 
-* ``--z3-rlimit=n`` and ``--cvc5-rlimit=n``
+* ``--z3-rlimit=n``, ``--cvc4-rlimit=n`` and ``--cvc5-rlimit=n``
 
   Set a resource limit for the solvers that run on z3 (``nativez3``, the default,
-  ``smt-z3``, ``unrollz3`` and their variants), resp. for ``smt-cvc5``, as a
+  ``smt-z3``, ``unrollz3`` and their variants), resp. for ``smt-cvc4`` and
+  ``smt-cvc5``, as a
   deterministic alternative to ``--timeout``: unlike a wall-clock timeout, the
   outcome does not depend on the machine or its load. The limit ``n`` is given in
   millions of solver resource units (``--z3-rlimit=2`` passes ``rlimit=2000000``
@@ -222,28 +223,12 @@ These options are available to all Stainless components:
 
   Export the verification and/or termination analyses to the given file.
 
-* ``--extra-deps=org:name_scalaVersion:version,...``
+* ``--classpath=<classpath>``
 
-  Fetch the specified dependencies, and add their sources to the set of files
-  processed by Stainless. Each dependency must be available as a source JAR
-  from MavenCentral, the EPFL-LARA bintray organization, your local Ivy database,
-  or through another resolver specified via ``--extra-resolvers``.
-
-  Note: Stainless will not pull transitive dependencies, so one has to specify
-  all transitive dependencies explicitely via this option.
-
-  Example: ``--extra-deps=ch.epfl.lara:stainless-algebra_2.12:0.1.2``
-
-* ``--extra-resolvers=URL,...``
-
-  Specify additional resolvers to be used to fetch the dependencies specified via
-  the ``--extra-deps`` option.
-
-  Note: The full URL of the resolver must be used.
-
-  Example: ``--extra-resolvers=https://oss.sonatype.org/content/repositories/snapshots/``
-
-  See the `Coursier source code <https://github.com/coursier/coursier/blob/8d011f7eeb2a9dde5ed2518fb2407e7aaecfc54f/modules/coursier/shared/src/main/scala/coursier/Repositories.scala>`_ for the list of most common repositories URLs.
+  Add the given directories and JARs to the classpath of the program, separated
+  by ``:`` (``;`` on Windows). Stainless reads the definitions that the program
+  uses from the TASTy files of these dependencies, so a library written for
+  Stainless can be used as a JAR, for instance one fetched with ``cs fetch``.
 
 
 Additional Options (by component)
@@ -266,6 +251,30 @@ Verification
 * ``--vc-cache``
 
   Use a persistent cache mechanism to speed up verification; on by default.
+  The cache, in the directory given by ``--cache-dir`` (``.stainless-cache/``
+  by default), has two files:
+
+  - ``vccachehash.bin`` holds the VCs proven valid, which later runs report as
+    "valid from cache";
+  - ``vccachehash-unknown.bin`` holds the VCs on which the solvers timed out or
+    reached their resource limit, which later runs report as, for instance,
+    "timeout (from cache)" without sending them to the solvers again. When
+    iterating on a proof, these slow VCs then fail fast if they didn't change.
+    Other inconclusive results (unknown, unroll bound reached) are not cached,
+    as they are usually fast. Such a VC is checked again when it changes, and when the options
+    that decide how hard the solvers try change: ``--solvers``, ``--timeout``,
+    ``--z3-rlimit``, ``--cvc5-rlimit``, ``--unroll-bound``, ``--unroll-factor``,
+    ``--feeling-lucky``, ``--check-models`` and ``--function-equality``.
+
+  Invalid VCs are never cached. With ``--binary-cache``, the files are
+  ``vccachebin.bin`` and ``vccachebin-unknown.bin``.
+
+* ``--recheck-unknown-vcs``
+
+  Empty the cache of the VCs that timed out or reached the resource limit (see
+  ``--vc-cache``) before verifying, so that all of them are sent to the solvers
+  again. The VCs that time out again are cached again. With ``--watch``, the
+  cache is emptied once, at the start.
 
 * ``--fail-early``
 
@@ -274,6 +283,17 @@ Verification
 * ``--fail-invalid``
 
   Aborts verification as soon as an invalid VC is found.
+
+* ``--sat-precond=[none|all|annotated] (default: none)``
+
+  Check that the preconditions of functions are satisfiable, so that their
+  postconditions don't hold only vacuously: Stainless generates an additional
+  verification condition, of kind "precondition satisfiability", which is
+  invalid when the precondition is unsatisfiable. With ``all``, it checks the
+  preconditions of all functions; with ``annotated``, only those of the
+  functions annotated with ``@checkSatPrecondition``. ``--sat-precond`` alone
+  means ``--sat-precond=all``. A witness given with ``requireWitness`` replaces
+  this check, see :doc:`verification`.
 
 
 

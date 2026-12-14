@@ -23,6 +23,8 @@ package stainless
   */
 package object extraction {
 
+import inox.collections.*
+
   val phases: Seq[(String, String)] = Seq(
     "UserFiltering"             -> "Remove all the library functions not used by the user",
     "Preprocessing"             -> "A preprocessing phase before the pipeline",
@@ -35,11 +37,15 @@ package object extraction {
     "PartialFunctions"          -> "Lift partial function preconditions",
     "XlangLowering"             -> "Lowering phase at the end of xlang phases",
     "InnerClasses"              -> "Lift inner classes",
+    "AbstractMethods"           -> "Check the use of AbstractMethodBody(), the body of abstract methods with a specification",
     "InternallyMutableFields"   -> "Check that @internallyMutable fields are only accessed by allowed methods, and not compared by equality",
+    "NoEqPropagation"           -> "Annotate @noeq the classes that hold or may be values of a @noeq type",
+    "EqualityCheck"             -> "Reject equalities on values that may be of type Any or of a @noeq type, such as Array, Float and Double",
     "ObservationallyPureCalls"  -> "Replace calls to observationally pure methods by their pure reference function",
     "Laws"                      -> "Rewrite laws as abstract functions with contracts",
     "SuperInvariants"           -> "Ensure super class invariant cannot be weakened in subclasses",
     "SuperCalls"                -> "Resolve super-function calls",
+    "StoredFields"              -> "Store the fields of mutable classes whose initialiser reads mutable state",
     "Sealing"                   -> "Seal every class and add mutable flags",
     "MethodLifting"             -> "Lift methods into dispatching functions",
     "MergeInvariants"           -> "Merge all class invariants into a single method",
@@ -51,7 +57,7 @@ package object extraction {
     "EffectElaboration"         -> "Transform all side-effectful operations into mutable map updates",
     "EffectsCheck"              -> "Check that effects only occur where allowed: purity, specifications, refinements and type parameters",
     "FunctionRewrite"           -> "Rewrite function/lambda signatures and call-sites to make aliasing effects explicit",
-    "ConditionalHoisting"       -> "Hoist if conditions into variables and lower matches into if-chains with hoisted case conditions",
+    "OperandHoisting"           -> "Lower matches into if-chains and bind to variables the conditions, arguments, receivers, indices and keys to name",
     "AssignmentRewrite"         -> "Inject refresh assignments for known-aliased variables after mutations",
     "AntiAliasing"              -> "Rewrite field and array mutations",
     "ReturnElimination"         -> "Eliminate `return` expressions",
@@ -61,6 +67,7 @@ package object extraction {
     "AdtSpecialization"         -> "Specialize classes into ADTs (when possible)",
     "TypeEncoding"              -> "Encode non-ADT types",
     "FunctionClosure"           -> "Lift inner functions",
+    "DispatchFlattening"        -> "Flatten method dispatches",
     "FunctionSpecialization"    -> "Specialize functions",
     "UnfoldOpaque"              -> "Injects equality assumption with inlined call for calls wrapped in unfold keyword",
     "CallSiteInline"            -> "Call-side inline for calls wrapped in inline keyword",
@@ -90,13 +97,13 @@ package object extraction {
   // The tag used when printing progress about which phase is currently running
   case object PhaseExtractionTag
 
-  val phaseNames: Set[String] = phases.map(_._1).toSet
+  val phaseNames: Set[String] = phases.map(_._1).toOrderedSet
 
   /** Unifies all stainless tree definitions */
   trait Trees extends ast.Trees { self =>
     case object Uncached extends Flag("uncached", Seq.empty)
 
-    override def getDeconstructor(that: inox.ast.Trees): inox.ast.TreeDeconstructor { val s: self.type; val t: that.type } = that match {
+    override protected def getDeconstructor(that: inox.ast.Trees): inox.ast.TreeDeconstructor { val s: self.type; val t: that.type } = that match {
       case tree: (Trees & that.type) => // The `& that.type` trick allows to convince scala that `tree` and `that` are actually equal...
         class DeconstructorImpl(override val s: self.type, override val t: tree.type & that.type) extends ConcreteTreeDeconstructor(s, t)
         new DeconstructorImpl(self, tree)
@@ -184,12 +191,6 @@ package object extraction {
   }
 
   given givenExtractionSemantics: extractionSemantics.type = extractionSemantics
-
-  def phaseSemantics(tr: ast.Trees)
-                    (pipeline: ExtractionPipeline { val s: tr.type; val t: extraction.trees.type }):
-                    inox.SemanticsProvider { val trees: tr.type } = {
-    getSemantics(tr)(syms => pipeline.extract(syms)._1)
-  }
 
   def getSemantics(tr: ast.Trees)(processSymbols: tr.Symbols => extraction.trees.Symbols):
                    inox.SemanticsProvider { val trees: tr.type } =

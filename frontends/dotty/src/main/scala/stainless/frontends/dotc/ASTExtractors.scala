@@ -1,6 +1,9 @@
 package stainless
 package frontends.dotc
 
+import inox.collections.*
+
+
 import scala.language.implicitConversions
 import scala.annotation.tailrec
 import dotty.tools.dotc._
@@ -28,7 +31,7 @@ trait ASTExtractors {
   def moduleFromName(nameStr: String): TermSymbol = requiredModule(typeName(nameStr))
 
   // Classes we ignore when considering the parents of a given class.
-  lazy val ignoredClasses = Set(
+  lazy val ignoredClasses = OrderedSet(
     defn.ObjectType,
     defn.EnumClass.typeRef,
     defn.SerializableType,
@@ -44,7 +47,7 @@ trait ASTExtractors {
   /** Values parameters and arguments of these types are stripped when
     * extracting code to Inox.
     */
-  lazy val ignoredParameterTypes = Set(
+  lazy val ignoredParameterTypes = OrderedSet(
     defn.ClassTagClass,
   )
 
@@ -56,7 +59,7 @@ trait ASTExtractors {
   // Annotations that are propagated to symbols owned by an owner containing these.
   // Note: we do not necessarily want @opaque/@inlineOnce function to have their inner functions
   // automatically annotated with @opaque/@inlineOnce, we therefore leave them out
-  private val propagatedAnnotations: Set[String] = Set(
+  private val propagatedAnnotations: Set[String] = OrderedSet(
     "stainless.annotation.ignore",
     "stainless.annotation.library",
     "stainless.annotation.extern",
@@ -111,7 +114,7 @@ trait ASTExtractors {
       } else {
         Seq.empty
       }
-    }).flatten.foldLeft[(Set[String], Seq[(String, Seq[tpd.Tree])])]((Set(), Seq())) {
+    }).flatten.foldLeft[(Set[String], Seq[(String, Seq[tpd.Tree])])]((OrderedSet(), Seq())) {
       case (acc @ (keys, _), (key, _)) if keys contains key => acc
       case ((keys, seq), (key, args)) => (keys + key, seq :+ (key -> args))
     }._2
@@ -130,13 +133,6 @@ trait ASTExtractors {
   }).toOption.getOrElse(inox.utils.NoPosition)
 
   // Well-known symbols that we match on
-
-  protected lazy val scalaAnySym  = classFromName("scala.Any")
-  protected lazy val scalaMapSym  = classFromName("scala.collection.immutable.Map")
-  protected lazy val scalaSetSym  = classFromName("scala.collection.immutable.Set")
-  protected lazy val scalaListSym = classFromName("scala.collection.immutable.List")
-
-  protected lazy val scalaProductClassSym = classFromName("scala.Product")
 
   protected lazy val exceptionSym = classFromName("stainless.lang.Exception")
 
@@ -161,7 +157,7 @@ trait ASTExtractors {
     all.flatMap { (java, stainless) =>
       val (javaSym, stainlessSym) = (getClassIfDefined(java), getClassIfDefined(stainless))
       if (javaSym.exists && stainlessSym.exists) Some(javaSym -> stainlessSym.asClass) else None
-    }.toMap
+    }.toOrderedMap
   }
 
   protected lazy val setSym         = classFromName("stainless.lang.Set")
@@ -169,50 +165,41 @@ trait ASTExtractors {
   protected lazy val mutableMapSym  = classFromName("stainless.lang.MutableMap")
   protected lazy val bagSym         = classFromName("stainless.lang.Bag")
   protected lazy val realSym        = classFromName("stainless.lang.Real")
-   protected lazy val cellSym       = classFromName("stainless.lang.Cell")
 
   protected lazy val unsignedModuleClass = moduleFromName("stainless.math.Unsigned").moduleClass
   private lazy val unsignedTypeNames = Seq("UByte" -> 8, "UShort" -> 16, "UInt" -> 32, "ULong" -> 64)
   /** The opaque types `UByte`, `UShort`, `UInt` and `ULong` of `stainless.math.Unsigned`, with their size. */
   protected lazy val unsignedTypeSyms: Map[Symbol, Int] = unsignedTypeNames.map { (name, size) =>
     unsignedModuleClass.info.decl(typeName(name)).symbol -> size
-  }.toMap
+  }.toOrderedMap
   /** The (module classes of the) companion objects of these types, with the size of the type. */
   protected lazy val unsignedCompanionSyms: Map[Symbol, Int] = unsignedTypeNames.map { (name, size) =>
     unsignedModuleClass.info.decl(termName(name)).symbol.moduleClass -> size
-  }.toMap
+  }.toOrderedMap
   /** The `@extern` functions of `stainless.math.UnsignedStrings` that stand for `toStringUnsigned`, by size. */
   protected lazy val unsignedToStringSyms: Map[Int, Symbol] = {
     val stringsModuleClass = moduleFromName("stainless.math.UnsignedStrings").moduleClass
     unsignedTypeNames.map { (name, size) =>
       size -> stringsModuleClass.info.decl(termName(name.toLowerCase + "ToString")).symbol
-    }.toMap
+    }.toOrderedMap
   }
 
   protected lazy val optionSymbol = classFromName("stainless.lang.Option")
   protected lazy val someSymbol   = classFromName("stainless.lang.Some")
   protected lazy val noneSymbol   = classFromName("stainless.lang.None")
 
-  protected lazy val listSymbol = classFromName("stainless.collection.List")
   protected lazy val consSymbol = classFromName("stainless.collection.Cons")
   protected lazy val nilSymbol  = classFromName("stainless.collection.Nil")
 
-  protected lazy val covListSymbol = classFromName("stainless.covcollection.List")
   protected lazy val covConsSymbol = classFromName("stainless.covcollection.::")
   protected lazy val covNilSymbol  = moduleFromName("stainless.covcollection.Nil").moduleClass
 
   protected lazy val optionClassSym     = classFromName("scala.Option")
   protected lazy val arraySym           = classFromName("scala.Array")
-  protected lazy val someClassSym       = classFromName("scala.Some")
   protected lazy val bigIntSym          = classFromName("scala.math.BigInt")
   protected lazy val stringSym          = classFromName("java.lang.String")
   protected lazy val wrappedFloatSym    = classFromName("stainless.lang.WrappedFloat")
   protected lazy val wrappedDoubleSym   = classFromName("stainless.lang.WrappedDouble")
-
-  protected def functionTraitSym(i:Int) = {
-    require(0 <= i && i <= 22)
-    classFromName("scala.Function" + i)
-  }
 
   def isTuple(sym: Symbol, size: Int): Boolean = {
     (size > 0 && size <= 22) && {
@@ -223,7 +210,7 @@ trait ASTExtractors {
 
   object TupleSymbol {
     // It is particularly time expensive so we cache this.
-    private val cache = MutableMap[Symbol, Option[Int]]()
+    private val cache = MutableOrderedMap[Symbol, Option[Int]]()
     private val cardinality = """Tuple(\d{1,2})""".r
     def unapply(sym: Symbol): Option[Int] = cache.getOrElse(sym, {
       // First, extract a guess about the cardinality of the Tuple.
@@ -260,10 +247,6 @@ trait ASTExtractors {
     }
   }
 
-  def isAnySym(sym: Symbol) : Boolean = {
-    getResolvedTypeSym(sym) == scalaAnySym
-  }
-
   def isSetSym(sym: Symbol) : Boolean = {
     getResolvedTypeSym(sym) == setSym
   }
@@ -284,35 +267,7 @@ trait ASTExtractors {
     getResolvedTypeSym(sym) == realSym
   }
 
-  def isCellSym(sym: Symbol): Boolean = {
-    getResolvedTypeSym(sym) == cellSym
-  }
-
-  def isScalaSetSym(sym: Symbol) : Boolean = {
-    getResolvedTypeSym(sym) == scalaSetSym
-  }
-
-  def isScalaListSym(sym: Symbol): Boolean = {
-    getResolvedTypeSym(sym) == scalaListSym
-  }
-
-  def isScalaMapSym(sym: Symbol) : Boolean = {
-    getResolvedTypeSym(sym) == scalaMapSym
-  }
-
-  def isOptionClassSym(sym : Symbol) : Boolean = {
-    sym == optionClassSym || sym == someClassSym
-  }
-
-  def isFunction(sym: Symbol, i: Int) : Boolean = {
-    0 <= i && i <= 22 && sym == functionTraitSym(i)
-  }
-
   def isArrayClassSym(sym: Symbol): Boolean = sym == arraySym
-
-  def hasIntType(t: tpd.Tree) = {
-    t.tpe frozen_<:< defn.IntClass.info
-  }
 
   def hasBigIntType(t: tpd.Tree) = isBigIntSym(t.tpe.typeSymbol)
 
@@ -322,13 +277,11 @@ trait ASTExtractors {
   def hasIntOrLongType(t: tpd.Tree): Boolean =
     (t.tpe frozen_<:< defn.IntType) || (t.tpe frozen_<:< defn.LongType)
 
-  def hasStringType(t: tpd.Tree) = isStringSym(t.tpe.typeSymbol)
-
-  private lazy val bvtypes = Set(defn.ByteType, defn.ShortType, defn.IntType, defn.LongType)
+  private lazy val bvtypes = OrderedSet(defn.ByteType, defn.ShortType, defn.IntType, defn.LongType)
 
   def hasBVType(t: tpd.Tree) = bvtypes.exists(bv => t.tpe frozen_<:< bv)
 
-  private lazy val fptypes = Set(defn.FloatType, defn.DoubleType)
+  private lazy val fptypes = OrderedSet(defn.FloatType, defn.DoubleType)
 
   def hasFPType(t: tpd.Tree) = fptypes.exists(fp => t.tpe frozen_<:< fp)
 
@@ -344,6 +297,16 @@ trait ASTExtractors {
 
   def isCopyMethod(sym: Symbol) = {
     (sym `is` Synthetic) && sym.name.isTermName && sym.name.toTermName.toString.startsWith("copy")
+  }
+
+  /** Whether `sym` is an object defined in the body of a class or trait (or of such an object), or the class of
+    * such an object.
+    *
+    * Stainless extracts these objects as member classes without fields (see `stainless.extraction.xlang.MemberClasses`).
+    */
+  def isMemberObject(sym: Symbol): Boolean = sym.exists && (sym `is` Module) && {
+    val cls = if (sym.isClass) sym else sym.moduleClass
+    cls.exists && cls.owner.isClass && !(cls.owner `is` Package) && (!(cls.owner `is` ModuleClass) || isMemberObject(cls.owner))
   }
 
   def canExtractSynthetic(sym: Symbol) = {
@@ -388,13 +351,6 @@ trait ASTExtractors {
     object ExIdentifier {
       def unapply(tree: tpd.Tree): Option[(Symbol, tpd.Ident)] = tree match {
         case i: tpd.Ident => Some((i.symbol, i))
-        case _ => None
-      }
-    }
-
-    object ExThis {
-      def unapply(tree: tpd.Tree): Option[(Symbol, tpd.This)] = tree match {
-        case thiz: tpd.This => Some((thiz.symbol, thiz))
         case _ => None
       }
     }
@@ -526,7 +482,7 @@ trait ASTExtractors {
 
         optCall.flatMap { case (id, tps, args) =>
           id.tpe match {
-            case ref @ TermRef(tt: ThisType, _) if !(ref.symbol.owner `is` Module) =>
+            case ref @ TermRef(tt: ThisType, _) if !(ref.symbol.owner `is` Module) || isMemberObject(ref.symbol.owner) =>
               Some((tt, id.symbol, tps, args))
             case _ => None
           }
@@ -603,13 +559,6 @@ trait ASTExtractors {
     object ExFPMaxCall {
       def unapply(tree: tpd.Tree): Option[(tpd.Tree, tpd.Tree)] = tree match {
         case Apply(ExSymbol("stainless", "math", "package$", "max"), Seq(lhs, rhs)) if hasFPType(tree) => Some((lhs, rhs))
-        case _ => None
-      }
-    }
-
-    object ExFloatNaN {
-      def unapply(tree: tpd.Tree): Option[tpd.Tree] = tree match {
-        case s@ExSymbol("scala", "Float", "NaN") => Some(s)
         case _ => None
       }
     }
@@ -727,7 +676,7 @@ trait ASTExtractors {
           // Receivers coming from the call site of an inlined method are wrapped in `Inlined` markers
           val newRec = rec.filterNot { r =>
             val recSym = stripInlineMarkers(r).symbol
-            (recSym `is` Module) && !(recSym `is` Case)
+            (recSym `is` Module) && !(recSym `is` Case) && !isMemberObject(recSym)
           }
           (newRec, sym, tps, args)
         }
@@ -824,7 +773,6 @@ trait ASTExtractors {
         case Apply(ExSymbol("stainless", "lang", "package$", "WrappedDouble"), Seq(arg)) => Some(arg)
         case Apply(ExSymbol("stainless", "lang", "package$", "Throwing"), Seq(arg)) => Some(arg)
         case Apply(ExSymbol("stainless", "lang", "package$", "BooleanDecorations"), Seq(arg)) => Some(arg)
-        case Apply(ExSymbol("stainless", "lang", "package$", "SpecsDecorations"), Seq(arg)) => Some(arg)
         case Apply(ExSymbol("stainless", "lang", "package$", "StringDecorations"), Seq(arg)) => Some(arg)
         case Apply(ExSymbol("stainless", "lang", "package$", "WhileDecorations"), Seq(arg)) => Some(arg)
         case _ => Some(tree)
@@ -1356,6 +1304,15 @@ trait ASTExtractors {
       }
     }
 
+    /** Matches `requireWitness(call)` and returns `call` */
+    object ExRequireWitnessExpression {
+      def unapply(tree: tpd.Tree): Option[tpd.Tree] = tree match {
+        case Apply(TypeApply(ExSymbol("stainless", "lang", "package$", "requireWitness"), _), List(call)) => Some(call)
+        case Apply(ExSymbol("stainless", "lang", "package$", "requireWitness"), List(call)) => Some(call)
+        case _ => None
+      }
+    }
+
     object ExAssertExpression {
       def unapply(tree: tpd.Tree): Option[(tpd.Tree, Option[String], Boolean)] = tree match {
         // Inlined assert call, due to Scala assert being an inline function.
@@ -1374,14 +1331,16 @@ trait ASTExtractors {
           }
 
         // This case can happen if we have an assert(expr) where expr can be reduced to false at compile-time.
+        // The condition takes the position of the assertion, which its verification condition reports.
         case Inlined(
           Ident(ExNamed("Predef$")) | Apply(Ident(ExNamed("assert")), _),
           Nil,
           Apply(ExSymbol("scala", "runtime", "Scala3RunTime$", "assertFailed"), args)
         ) =>
+          val cond = tpd.Literal(Constant(false)).withSpan(tree.span)
           args.map(stripInlineMarkers) match {
-            case List(Literal(cnst: Constant)) => Some((tpd.Literal(Constant(false)), Some(cnst.stringValue), false))
-            case _ => Some((tpd.Literal(Constant(false)), None, false))
+            case List(Literal(cnst: Constant)) => Some((cond, Some(cnst.stringValue), false))
+            case _ => Some((cond, None, false))
           }
 
         // Scala 3 does not inline the calls to Scala's assert in the body of an inline method.

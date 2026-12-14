@@ -14,7 +14,7 @@ import java.io.PrintWriter
 
 import Utils._
 
-class GenCSuite extends AnyFunSuite with inox.ResourceUtils with InputUtils with Matchers {
+class GenCSuite extends AnyFunSuite with inox.ResourceUtils with InputUtils with Matchers with Budgeted with Sharded {
   val validFiles = resourceFiles("genc/valid", _.endsWith(".scala"), false).map(_.getPath)
   val invalidFiles = resourceFiles("genc/invalid", _.endsWith(".scala"), false).map(_.getPath)
   val tailrecFiles = validFiles.filter(_.toLowerCase.contains("tailrec".toLowerCase)).map { path =>
@@ -31,16 +31,21 @@ class GenCSuite extends AnyFunSuite with inox.ResourceUtils with InputUtils with
   }
   val ctx = TestContext.empty
 
+  // The tests of a file share a shard, as they check the C code that its --genc test generates.
+  override protected def shardKey(testName: String): String =
+    raw"([^/ ]+)\.scala".r.findAllMatchIn(testName).toSeq.lastOption.fold(testName)(_.group(1))
+
   for (file <- invalidFiles) {
     val cFile = file.replace(".scala", ".c")
     val outFile = file.replace(".scala", ".out")
     test(s"stainless --genc --genc-output=$cFile $file should fail") {
-      // The program must be rejected, either by GenC (FatalError) or earlier by Stainless (MalformedStainlessCode)
+      // The program must be rejected, either by GenC (FatalError) or earlier by Stainless (MalformedStainlessCode,
+      // or ExtractionFailed for a phase that reports all its errors)
       intercept[Exception] {
         runMainWithArgs(Array(file) :+ "--genc" :+ s"--genc-output=$cFile" :+ "--skip-verification")
       } match {
-        case _: inox.FatalError | _: extraction.MalformedStainlessCode => ()
-        case e => fail(s"Expected a FatalError or a MalformedStainlessCode, but got $e")
+        case _: inox.FatalError | _: extraction.MalformedStainlessCode | _: extraction.ExtractionFailed => ()
+        case e => fail(s"Expected a FatalError, a MalformedStainlessCode or an ExtractionFailed, but got $e")
       }
     }
   }
@@ -48,12 +53,20 @@ class GenCSuite extends AnyFunSuite with inox.ResourceUtils with InputUtils with
   // GenC requires the programs to verify with `--strict-arithmetic` (the default), so that the generated C
   // code does not overflow, divide by zero, or shift by too many bits (which is undefined behavior in C).
   for (file <- validFiles) {
-    val extraOpts = Seq("--batched", "--solvers=smt-z3", "--timeout=10")
-    test(s"stainless ${extraOpts.mkString(" ")} $file") {
-      val (localCtx, optReport) = runMainWithArgs(Array(file) ++ extraOpts)
-      assert(localCtx.reporter.errorCount == 0, "No errors")
-      assert(optReport.nonEmpty, "Valid report returned by Stainless")
-      assert(optReport.get.isSuccess, "Only valid VCs")
+    // The budget of the suite bounds the queries, and the timeout is only a backstop
+    // The VC cache is off, so that the queries are checked on every run, whatever earlier runs left in it
+    val extraOpts = Seq("--batched", "--solvers=smt-z3", "--timeout=60", "--vc-cache=false")
+    val name = s"genc/valid/${new File(file).getName.stripSuffix(".scala")}"
+    val testName = s"stainless ${extraOpts.mkString(" ")} $file"
+    test(testName) {
+      budgeted(name, testName, inox.Options.empty) { extra =>
+        val (localCtx, optReport) = runMainWithArgs(Array(file) ++ extraOpts, o => budgetOptions(name, o) ++ extra)
+        (localCtx.options, optReport, (localCtx, optReport))
+      } { (localCtx, optReport) =>
+        assert(localCtx.reporter.errorCount == 0, "No errors")
+        assert(optReport.nonEmpty, "Valid report returned by Stainless")
+        assert(optReport.get.isSuccess, "Only valid VCs")
+      }
     }
   }
 

@@ -4,6 +4,8 @@ package stainless
 package extraction
 package oo
 
+import inox.collections.*
+
 class AdtSpecialization(override val s: Trees, override val t: Trees)
                        (using override val context: inox.Context)
   extends CachingPhase
@@ -20,6 +22,7 @@ class AdtSpecialization(override val s: Trees, override val t: Trees)
   private def isCandidate(id: Identifier)(using symbols: s.Symbols): Boolean = {
     import s._
     val cd = symbols.getClass(id)
+    def placeholders = symbols.classes.values.count(_.flags contains IsPlaceholder)
 
     cd.parents match {
       case Nil =>
@@ -27,6 +30,8 @@ class AdtSpecialization(override val s: Trees, override val t: Trees)
           val cs = cd.children
           (cd.parents.size <= 1) &&
           (cd.typeMembers.isEmpty) &&
+          // An unknown subclass may extend other open classes, which sorts can't express (see `TypeEncoding`)
+          !((cd.flags contains IsPlaceholder) && placeholders > 1) &&
           (cs forall rec) &&
           (cd.parents forall (_.tps == cd.typeArgs)) &&
           ((cd.flags contains IsAbstract) || cs.isEmpty) &&
@@ -121,9 +126,9 @@ class AdtSpecialization(override val s: Trees, override val t: Trees)
   private def descendantKey(id: Identifier)(using symbols: s.Symbols): CacheKey =
     SetKey(
       (symbols.dependencies(id) + id)
-        .flatMap(id => Set(id) ++ symbols.lookupClass(id).toSeq.flatMap { cd =>
+        .flatMap(id => OrderedSet(id) ++ symbols.lookupClass(id).toSeq.flatMap { cd =>
           val rootCd = symbols.getClass(root(cd.id))
-          val classes = Set(rootCd.id) ++ rootCd.descendants.map(_.id)
+          val classes = OrderedSet(rootCd.id) ++ rootCd.descendants.map(_.id)
           classes ++ classes.flatMap(id => symbols.getClass(id).typeMembers)
         })
     )
@@ -165,7 +170,7 @@ class AdtSpecialization(override val s: Trees, override val t: Trees)
   }
 
   private def keepSortFlag(flag: s.Flag): Boolean = flag match {
-    case s.IsAbstract | s.IsSealed | s.IsCaseObject | s.IsExtensible => false
+    case s.IsAbstract | s.IsSealed | s.IsOpen | s.IsPlaceholder | s.IsCaseObject | s.IsExtensible => false
     case _ => true
   }
 
@@ -179,7 +184,7 @@ class AdtSpecialization(override val s: Trees, override val t: Trees)
           sortTparams,
           constructors(cd.id).map { cid =>
             val consCd = context.symbols.getClass(cid)
-            val tpMap = (consCd.tparams.map(tpd => context.transform(tpd).tp) zip sortTparams.map(_.tp)).toMap
+            val tpMap = (consCd.tparams.map(tpd => context.transform(tpd).tp) zip sortTparams.map(_.tp)).toOrderedMap
             new t.ADTConstructor(
               constructorID(cid),
               cd.id,

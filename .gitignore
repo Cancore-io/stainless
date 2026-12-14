@@ -128,4 +128,5 @@ encoded.txt
 .DS_Store
 
 # CI
-temp/__pycache__/
+temp/
+.vc-cache/

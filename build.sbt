@@ -4,6 +4,39 @@ enablePlugins(GitVersioning)
 enablePlugins(GitBranchPrompt)
 
 git.useGitDescribe := true
+// sbt-git 3 scopes the public alias to the project; inherited versions need this too.
+ThisBuild / git.useGitDescribe := true
+
+// SemanticDB, for the rules of `sbt "scalafix --check"` (see .scalafix.conf)
+ThisBuild / semanticdbEnabled := true
+// Fetches what `scalafix --check` would otherwise download when it runs, so that the CI can cache it
+// with the other dependencies: the Scalafix CLI, and the Scala 2.13 library that Scalafix compiles
+// the rules of .scalafix.conf against. It replaces Inox's alias of the same name.
+addCommandAlias("scalafixFetch", "; stainless-core/scalafix --help ; scalafixFetchRuleLibrary")
+lazy val scalafixFetchRuleLibrary =
+  taskKey[Unit]("Fetches the Scala library that Scalafix compiles the rules of .scalafix.conf against")
+// Scalafix fetches it with coursier, from its default repositories, only when it compiles the `file:`
+// rules (see IsolatedScala213Compiler in Scalafix): this is the same fetch, into the same cache
+scalafixFetchRuleLibrary := {
+  coursierapi.Fetch.create()
+    .addDependencies(coursierapi.Dependency.of("org.scala-lang", "scala-library", _root_.scalafix.sbt.BuildInfo.scala213))
+    .fetch()
+}
+useJGitOnlyForReads
+
+// Keep the seven-character descriptions used by the packaging scripts instead of
+// modern JGit's adaptive abbreviation length.
+ThisBuild / git.gitDescribedVersion := {
+  val patterns = (ThisBuild / git.gitDescribePatterns).value
+  val tagToVersion = (ThisBuild / git.gitTagToVersionNumber).value
+  val repo = new org.eclipse.jgit.storage.file.FileRepositoryBuilder()
+    .findGitDir((ThisBuild / baseDirectory).value).build()
+  try {
+    scala.util.Try(Option(new org.eclipse.jgit.api.Git(repo).describe()
+      .setTags(true).setAbbrev(7).setMatch(patterns: _*).call()))
+      .toOption.flatten.map(v => tagToVersion(v).getOrElse(v))
+  } finally repo.close()
+}
 
 Global / excludeLintKeys += buildInfoKeys
 Global / excludeLintKeys += buildInfoOptions
@@ -11,7 +44,7 @@ Global / excludeLintKeys += buildInfoPackage
 Global / excludeLintKeys += testOptions
 Global / excludeLintKeys += publishArtifact
 
-val circeVersion = "0.14.1"
+val upickleVersion = "4.4.3"
 
 // The number of test suites (e.g. VerificationSuite, UncheckedSuite) run in parallel
 // Note that this does not dictate the parallelism per test case (e.g. verification/valid/AbstractPost.scala,
@@ -75,26 +108,17 @@ lazy val commonSettings: Seq[Setting[_]] = artifactSettings ++ Seq(
   scalacOptions ++= Seq("-release", "21"),
   javacOptions ++= Seq("--release", "21"),
 
-  resolvers += ("uuverifiersStainless" at "https://eldarica.org/maven"),
-
   libraryDependencies ++= Seq(
     // "ch.epfl.lara"    %% "inox"          % inoxVersion,
     // "ch.epfl.lara"    %% "inox"          % inoxVersion % "test" classifier "tests",
-    "io.circe"               %% "circe-core"                 % circeVersion,
-    "io.circe"               %% "circe-generic"              % circeVersion,
-    "io.circe"               %% "circe-parser"               % circeVersion,
-    ("io.get-coursier"       %% "coursier"                   % "2.0.16").cross(CrossVersion.for3Use2_13),
-    "com.typesafe"            % "config"                     % "1.3.4",
+    "com.lihaoyi"            %% "ujson"                      % upickleVersion,
+    "com.typesafe"            % "config"                     % "1.4.10",
 
-    "org.scalatest"   %% "scalatest"     % "3.2.9" % "test"
+    "org.scalatest"   %% "scalatest"     % "3.2.20" % "test",
+    "com.lihaoyi"     %% "upickle"       % upickleVersion % "test"
   ),
 
-  // There is a conflict with the cross version of scala-xml.
-  // Coursier depends on 2.13 while scalatest on 3.0.
-  // We can get away by excluding 3.0 and using the 2.13 version instead.
-  // Note that we leverage excludeDependencies that also excludes the dependency brought by the dependsOn inox.
   excludeDependencies ++= Seq(
-    ExclusionRule("org.scala-lang.modules", "scala-xml_3"),
     // These are required because we use a custom scalaOrganization and want a single
     // version of the Scala library in the classpath. Without it, SBT would pull an
     // org.scala-lang library from transitive dependencies as well.
@@ -246,10 +270,7 @@ Global / concurrentRestrictions := Seq(
   Tags.limit(Tags.Test, nTestSuiteParallelism)
 )
 
-def ghProject(repo: String, version: String) = RootProject(uri(s"${repo}#${version}"))
-
 lazy val inox = RootProject(file("./inox"))
-lazy val cafebabe = ghProject("https://git:git@github.com/epfl-lara/cafebabe.git", "d55cd3fb2e5194a57766d585370a7c7790abff4d")
 
 // Allow integration test to use facilities from regular tests
 lazy val IntegrationTest = config("it") extend(Test)
@@ -257,18 +278,22 @@ lazy val IntegrationTest = config("it") extend(Test)
 lazy val `stainless-core` = (project in file("core"))
   .disablePlugins(AssemblyPlugin)
   .enablePlugins(BuildInfoPlugin)
-  //.enablePlugins(SphinxPlugin)
   .settings(name := "stainless-core")
-  .settings(commonSettings, publishMavenSettings)
-  //.settings(site.settings)
+  // Not published to Maven Central (no `publishTo`): it depends on Inox, which is built from
+  // source. The compiler plugin, which is published, bundles it.
+  .settings(commonSettings)
+  .settings(
+    // The JVM bytecode library of the code generation evaluator (CodeGenEvaluator)
+    libraryDependencies += "ch.epfl.lara" %% "cafebabe" % "1.3.0",
+  )
   .dependsOn(inox % "compile->compile;test->test")
-  .dependsOn(cafebabe % "compile->compile")
 
 lazy val `stainless-library` = (project in file("frontends") / "library")
   .disablePlugins(AssemblyPlugin)
   .settings(stainlessLibSettings, publishMavenSettings)
   .settings(
     name := "stainless-library",
+    description := "The Stainless library: the specification constructs, annotations and verified data structures of the Stainless verification framework",
     scalaVersion := stainlessScalaVersion,
     crossVersion := CrossVersion.binary,
     Compile / scalaSource := baseDirectory.value / "stainless"
@@ -276,7 +301,7 @@ lazy val `stainless-library` = (project in file("frontends") / "library")
 
 lazy val `stainless-algebra` = (project in file("frontends") / "algebra")
   .disablePlugins(AssemblyPlugin)
-  .settings(stainlessLibSettings, publishMavenSettings)
+  .settings(stainlessLibSettings)
   .settings(
     name := "stainless-algebra",
     version := "0.1.2",
@@ -296,11 +321,20 @@ lazy val `stainless-dotty` = (project in file("frontends/dotty"))
   .settings(noPublishSettings)
   .settings(
     name := "stainless-dotty",
+    Universal / stage := {
+      val stagedDirectory = (Universal / stage).value
+      val launcher = stagedDirectory / "bin" / executableScriptName.value
+      streams.value.log.info(s"Stainless launcher staged at ${launcher.getAbsolutePath}")
+      stagedDirectory
+    },
     // Check the launcher's JDK at runtime, after processing -java-home.
     bashScriptExtraDefines += """process_my_args() {
-  local runtime_java_version
+  local runtime_java_version runtime_java_major=0
   runtime_java_version=$("$java_cmd" -version 2>&1 | awk -F '"' '/version/ {print $2; exit}')
-  if [[ "$runtime_java_version" =~ ^([0-9]+) ]] && [[ "${BASH_REMATCH[1]}" -ge 25 ]]; then
+  if [[ "$runtime_java_version" =~ ^([0-9]+) ]]; then
+    runtime_java_major=${BASH_REMATCH[1]}
+  fi
+  if [[ "$runtime_java_major" -ge 25 ]]; then
     # Prepend the default so explicit JVM options can override it.
     java_args=("-XX:+UseCompactObjectHeaders" "${java_args[@]}")
   fi
@@ -311,14 +345,27 @@ lazy val `stainless-dotty` = (project in file("frontends/dotty"))
 """,
     libraryDependencies += laraOrganization %% "scala3-compiler" % stainlessScalaVersion,
     buildInfoKeys ++= Seq[BuildInfoKey]("useJavaClassPath" -> false),
-    // We include Scala library to be certain we also include scala-parser-combinators (which is not shipped with the Scala std library)
-    assemblyPackageScala / assembleArtifact := true,
+    // This assembly is the jar of the compiler plugin (see `stainless-dotty-plugin`), which runs
+    // inside the Scala compiler it was built for. Scala 3 loads plugins in a class loader whose
+    // parent holds the compiler, the Scala library and their dependencies, so copies of them in
+    // the jar would never be used: leave out the jars of the Scala instance.
+    // The native Z3 interface (ScalaZ3) is platform-independent: it bundles the native libraries of
+    // Z3 for all platforms. It is part of the assembly, so that the compiler plugin needs no solver
+    // on the PATH (at the cost of 55MB).
     assembly / assemblyExcludedJars := {
-      val cp = (assembly / fullClasspath).value
-      // The native Z3 interface (ScalaZ3, with the native libraries of Z3 for all platforms) would
-      // add 55MB to the compiler plugin, which then falls back to the SMT-LIB solvers (as before,
-      // when ScalaZ3 was platform-dependent). stainless-dotty-standalone includes it.
-      cp filter {_.data.getName.startsWith("scalaz3")}
+      val compilerJars = scalaInstance.value.allJars.map(_.getName).toSet
+      (assembly / fullClasspath).value.filter(jar => compilerJars(jar.data.getName))
+    },
+    // The compiler loads the classes of a plugin by reflection, and the plugin jar is not on the classpath of the
+    // programs it compiles, so the compiler never reads the TASTy files of the jar. Users get the TASTy files of the
+    // Stainless library from `stainless-library`.
+    assembly / assemblyMergeStrategy := {
+      val default = (assembly / assemblyMergeStrategy).value
+
+      {
+        case path if path.endsWith(".tasty") => MergeStrategy.discard
+        case path => default(path)
+      }
     },
   )
   .dependsOn(`stainless-core`)
@@ -326,10 +373,31 @@ lazy val `stainless-dotty` = (project in file("frontends/dotty"))
   .dependsOn(inox % "test->test;it->test,it")
   .configs(IntegrationTest)
 
+/** The semantics of Stainless's trees, in `proofs`: `semantics.md` extends Inox's
+ *  (`inox/proofs/semantics.md`), and `sbt stainless-proofs/run` generates its Scala evaluator. Its
+ *  tests check the extraction against it. It is a build-time tool, so it is not published.
+ */
+lazy val `stainless-proofs` = (project in file("proofs"))
+  .disablePlugins(AssemblyPlugin)
+  .settings(commonSettings, noPublishSettings)
+  .settings(
+    // As in stainless-dotty, whose test utilities it uses.
+    scalacOptions += "-language:experimental.qualifiedTypes",
+    // Paths are relative to `proofs`. The evaluators recurse deeply.
+    fork := true,
+    Test / javaOptions ++= Seq("-Xss256M", "-Xms1024M"),
+    // `-Dsemantics-files=a.scala,b.scala` and `-Dsemantics-inputs=N` set what the tests run on
+    Test / javaOptions ++= sys.props.toSeq.collect { case (k, v) if k.startsWith("semantics-") => s"-D$k=$v" },
+    Compile / run / mainClass := Some("stainless.semantics.Codegen"),
+  )
+  .dependsOn(`stainless-dotty` % "compile->compile;test->test")
+  .dependsOn(ProjectRef(file("./inox"), "proofs"))
+
 lazy val `stainless-dotty-plugin` = (project in file("frontends") / "stainless-dotty-plugin")
   .settings(artifactSettings, publishMavenSettings, assemblySettings)
   .settings(
     name := "stainless-dotty-plugin",
+    description := "The Stainless verification framework, as a plugin of the Scala 3 compiler",
     crossVersion := CrossVersion.full, // because compiler api is not binary compatible
     Compile / packageBin := (`stainless-dotty` / Compile / assembly).value
   )
@@ -345,8 +413,6 @@ lazy val `stainless-dotty-standalone` = (project in file("frontends") / "stainle
     assembly / assemblyJarName := (name.value + "-" + version.value + ".jar"),
     Runtime / unmanagedJars := (`stainless-dotty` / Runtime / unmanagedJars).value,
     assemblyPackageScala / assembleArtifact := true,
-    // The native Z3 interface (ScalaZ3) is platform-independent: it bundles the native libraries of
-    // Z3 for all platforms, so it is part of the standalone jar.
     assembly / assemblyExcludedJars := Seq(),
   )
   .dependsOn(`stainless-dotty`)
@@ -355,7 +421,6 @@ lazy val `sbt-stainless` = (project in file("sbt-plugin"))
   .enablePlugins(BuildInfoPlugin)
   .enablePlugins(SbtPlugin)
   .settings(baseSettings)
-  .settings(publishSbtSettings)
   .settings(
     // Note: sbt-stainless is itself compiled with Scala 2.12 (as is SBT 1.x)
     description := "Plugin integrating Stainless in sbt",
@@ -379,6 +444,12 @@ lazy val `sbt-stainless` = (project in file("sbt-plugin"))
       "-Dplugin.version=" + version.value,
       "-Ddotty.version=" + stainlessScalaVersion
     ) ++ sys.props.get("sbt.ivy.home").map("-Dsbt.ivy.home=" + _), // where scriptedDependencies publishes
+    // The libraries of sbt load native code, and some of them use sun.misc.Unsafe (the lazy vals of its launcher,
+    // zero-allocation-hashing), which Java 24 and later warn about. The sbt launcher script passes these options, but
+    // the scripted tests run the launcher's jar. Java 22 and older don't know the second option.
+    scriptedLaunchOpts ++= "--enable-native-access=ALL-UNNAMED" +: (
+      if (java.lang.Runtime.version().feature() >= 24) Seq("--sun-misc-unsafe-memory-access=allow") else Seq()
+    ),
     scriptedBufferLog := false,
     scriptedDependencies := {
       publishLocal.value
@@ -407,18 +478,31 @@ lazy val root = (project in file("."))
   .dependsOn(`stainless-library`, `stainless-dotty`, `sbt-stainless`)
   .aggregate(`stainless-core`, `stainless-library`, `stainless-dotty`, `sbt-stainless`, `stainless-dotty-plugin`, `stainless-crypto-oracle`)
 
-def commonPublishSettings = Seq(
-  bintrayOrganization := Some("epfl-lara")
-)
-
-// by default sbt-bintray publishes all sbt plugins in Ivy style
-def publishSbtSettings = commonPublishSettings ++ Seq(
-  bintrayRepository := "sbt-plugins"
-)
-
-// by default sbt-bintray publishes all artifacts but sbt plugins in Maven style
-def publishMavenSettings = commonPublishSettings ++ Seq(
-  bintrayRepository := "maven"
+// Publishing to Maven Central (see .github/workflows/stainless-release.yml). Only the Stainless
+// library (ch.epfl.lara:stainless-library_3) and the compiler plugin
+// (ch.epfl.lara:stainless-dotty-plugin_<Scala version>) are published there. The version comes
+// from the latest tag, through `git describe` (sbt-git): v0.11.0 gives 0.11.0, and -SNAPSHOT is
+// appended when the working tree has uncommitted changes.
+// `sbt stainless-library/publishSigned stainless-dotty-plugin/publishSigned` signs the artifacts
+// and stages them locally in target/sona-staging. `sbt sonaBundle` packages them for the GitHub
+// release. The stainless-maven-central.yml workflow submits that bundle to the Central Portal.
+def publishMavenSettings: Seq[Setting[_]] = Seq(
+  homepage := Some(url("https://epfl-lara.github.io/stainless/")),
+  scmInfo := Some(ScmInfo(
+    url("https://github.com/epfl-lara/stainless"),
+    "scm:git:git@github.com:epfl-lara/stainless.git",
+  )),
+  developers := List(
+    Developer("epfl-lara", "EPFL Lab for Automated Reasoning and Analysis", "lara.maven@epfl.ch", url("https://lara.epfl.ch")),
+  ),
+  publishMavenStyle := true,
+  Test / publishArtifact := false,
+  pomIncludeRepository := { _ => false },
+  // A change of the minor version, from 0.11.x to 0.12.0, may break binary compatibility
+  versionScheme := Some("early-semver"),
+  publishTo := localStaging.value,
+  // The key that signs the artifacts, when the keyring holds several
+  pgpSigningKey := sys.env.get("PGP_FINGERPRINT"),
 )
 
 // FIXME assembly should be disabled at the top level, but isn't

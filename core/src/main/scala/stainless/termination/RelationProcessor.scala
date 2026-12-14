@@ -3,6 +3,8 @@
 package stainless
 package termination
 
+import inox.collections.*
+
 import inox.utils._
 
 class RelationProcessor(override val checker: ProcessingPipeline)
@@ -12,6 +14,8 @@ class RelationProcessor(override val checker: ProcessingPipeline)
                          val checker: chker.type
                        })
   extends OrderingProcessor("Relation Processor " + ordering.description, checker, ordering) {
+
+  override def shortName: String = s"relation (${ordering.shortDescription})"
 
   def this(chker: ProcessingPipeline,
            ordering: OrderingRelation & Strengthener & RelationBuilder {
@@ -53,7 +57,7 @@ class RelationProcessor(override val checker: ProcessingPipeline)
         val solved = formulas.map {
           case (fid, (gt, ge)) =>
             if (api.solveVALID(gt).contains(true)) Success
-            else if (api.solveVALID(ge).contains(true)) Dep(Set(fid))
+            else if (api.solveVALID(ge).contains(true)) Dep(OrderedSet(fid))
             else Failure
         }
 
@@ -80,9 +84,9 @@ class RelationProcessor(override val checker: ProcessingPipeline)
             (p._1, IntegerLiteral(iteration))
           }
           (newFds, nokDeps)
-      } ((ok.toSet, nok))
+      } ((ok.toOrderedSet, nok))
 
-      (allOk, allNok.map(_._1).toSet ++ decreasing.collect { case (fd, Failure) => fd })
+      (allOk, allNok.map(_._1).toOrderedSet ++ decreasing.collect { case (fd, Failure) => fd })
     }
 
     assert(terminating.map(_._1) ++ nonTerminating == problem.funSet)

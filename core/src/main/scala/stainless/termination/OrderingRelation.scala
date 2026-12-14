@@ -3,11 +3,16 @@
 package stainless
 package termination
 
+import inox.collections.*
+
 trait OrderingRelation extends SolverProvider {
   val checker: ProcessingPipeline
   import checker.program.trees._
 
   val description: String
+
+  /** A few words for [[description]], as reports show it. */
+  def shortDescription: String = description
 
   /** Strictly decreasing: args1 < args2 */
   def lessThan(args1: Seq[Expr], args2: Seq[Expr]): Expr
@@ -24,6 +29,7 @@ trait SumOrdering extends OrderingRelation { self: StructuralSize =>
   import checker.program.symbols.{given, _}
 
   val description = "comparing sum of argument sizes"
+  override def shortDescription = "sum"
 
   def lessThan(args1: Seq[Expr], args2: Seq[Expr]): Expr = {
     LessThan(self.fullSize(tupleWrap(args1)), self.fullSize(tupleWrap(args2)))
@@ -41,6 +47,7 @@ trait LexicographicOrdering extends OrderingRelation { self: StructuralSize =>
   import checker.program.symbols.{given, _}
 
   val description = "comparing argument lists lexicographically"
+  override def shortDescription = "lexicographic"
 
   def lessThan(args1: Seq[Expr], args2: Seq[Expr]): Expr = {
     lexicographicallySmaller(args1, args2, strict = true, sizeOfOneExpr = e => self.fullSize(e))
@@ -62,19 +69,20 @@ trait BVOrdering extends OrderingRelation { self: StructuralSize =>
   import checker.program.symbols.{given, _}
 
   val description = "comparing bitvector arguments lexicographically"
+  override def shortDescription = "bitvector"
 
   def bvSize(e: Expr): Expr = FunctionInvocation(bvAbs(e.getType.asInstanceOf[BVType]).id, Seq(), Seq(e))
 
   /* Note: We swap the arguments to the [[lexicographicallySmaller]] call since
    * [[bvSize]] maps into negative values! (avoids -Integer.MIN_VALUE overflow) */
   def groupedBySize(as: Seq[Expr]): Map[Int, Seq[Expr]] =
-    as.collect { case IsTyped(e, BVType(_, i)) => i -> e }.groupBy(_._1).view.mapValues(_.map(_._2)).toMap
+    as.collect { case IsTyped(e, BVType(_, i)) => i -> e }.orderedGroupBy(_._1).view.mapValues(_.map(_._2)).toOrderedMap
 
   private def compare(args1: Seq[Expr], args2: Seq[Expr], strict: Boolean): Expr = {
     val bv1 = groupedBySize(args1)
     val bv2 = groupedBySize(args2)
 
-    val commonKeys = bv1.keys.toSet intersect bv2.keys.toSet
+    val commonKeys = bv1.keys.toOrderedSet intersect bv2.keys.toOrderedSet
 
     orJoin(commonKeys.map { k =>
       // Here we swap bv1 and bv2!
@@ -102,7 +110,7 @@ trait BVOrdering extends OrderingRelation { self: StructuralSize =>
   // no correct measure will be inferred.
   def measure(args: Seq[Expr]): Expr = {
     val bv = groupedBySize(args)
-    val maxLength = bv.keys.reduceLeft(_ max _)
+    val maxLength = bv.keySet.reduceLeft(_ max _)
 
     val measures = bv.view.mapValues { s =>
       self.fullSize(tupleWrap(s))

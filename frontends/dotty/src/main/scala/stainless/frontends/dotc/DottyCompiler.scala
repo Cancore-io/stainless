@@ -3,6 +3,8 @@
 package stainless
 package frontends.dotc
 
+import inox.collections.*
+
 import dotty.tools.dotc.{Main => _, _}
 import plugins._
 import dotty.tools.dotc.reporting.{Diagnostic, Reporter => DottyReporter}
@@ -41,8 +43,8 @@ class DottyCompiler(ctx: inox.Context, callback: CallBack) extends Compiler {
 
   private class ExtractionPhase extends PluginPhase {
     override val phaseName = "stainless"
-    override val runsAfter = Set(Pickler.name)
-    override val runsBefore = Set(FirstTransform.name)
+    override val runsAfter = OrderedSet(Pickler.name)
+    override val runsBefore = OrderedSet(FirstTransform.name)
     // Note: this must not be instantiated within `run`, because we need the underlying `symbolMapping` in `StainlessExtraction`
     // to be shared across multiple compilation unit.
     private val extraction = new StainlessExtraction(ctx)
@@ -129,7 +131,7 @@ private class SimpleReporter(val reporter: inox.Reporter) extends DottyReporter 
 
   private def isSafeInitWarning(dia: Diagnostic): Boolean = {
     // It seems that we can't extract the type of warning we got, so we have to resort to using questionable practices
-    val msgs = Set("Access non-initialized",
+    val msgs = OrderedSet("Access non-initialized",
       "Promote the value under initialization",
       "on a value with an unknown initialization",
       "may cause initialization errors",
@@ -140,7 +142,7 @@ private class SimpleReporter(val reporter: inox.Reporter) extends DottyReporter 
   }
 
   private def isPatmatExhaustivity(dia: Diagnostic): Boolean = {
-    val msgs = Set("If the narrowing is intentional, this can be communicated",
+    val msgs = OrderedSet("If the narrowing is intentional, this can be communicated",
       "match may not be exhaustive")
     dia.level == WARNING && msgs.exists(dia.message.contains)
   }
@@ -157,10 +159,8 @@ object DottyCompiler {
   ) extends FrontendFactory {
 
     /** Overridden to not include library sources. */
-    final override protected def allCompilerArguments(ctx: inox.Context, compilerArgs: Seq[String]): Seq[String] = {
-      val extraSources = extraSourceFiles(ctx)
-      extraCompilerArguments ++ extraSources ++ compilerArgs
-    }
+    final override protected def allCompilerArguments(ctx: inox.Context, compilerArgs: Seq[String]): Seq[String] =
+      extraCompilerArguments ++ compilerArgs
 
     override def apply(ctx: inox.Context, compilerArgs: Seq[String], callback: CallBack): Frontend =
       new ThreadedFrontend(callback, ctx) {

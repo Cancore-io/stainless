@@ -1,6 +1,8 @@
 package stainless
 package frontends.dotc
 
+import inox.collections.*
+
 import dotty.tools.dotc._
 import core._
 import Symbols._
@@ -40,7 +42,7 @@ class FragmentChecker(inoxCtx: inox.Context)(using override val dottyCtx: DottyC
   import ExpressionExtractors._
   import StructuralExtractors._
 
-  private val errors = mutable.Set.empty[(Int, Int, String)]
+  private val errors = mutable.LinkedHashSet.empty[(Int, Int, String)]
 
   /**
    * Report an error, unless there is already an error with the same message reported in an enclosing position.
@@ -58,7 +60,7 @@ class FragmentChecker(inoxCtx: inox.Context)(using override val dottyCtx: DottyC
     errors.flatMap { case (s, e, msg) =>
       if (s <= start && end <= e) Some(msg)
       else None
-    }.toSet
+    }.toOrderedSet
   }
 
   def hasErrors(): Boolean = errors.nonEmpty
@@ -399,13 +401,13 @@ class FragmentChecker(inoxCtx: inox.Context)(using override val dottyCtx: DottyC
 
     private val BigInt_ApplyMethods =
       (StainlessLangPackage.map(_.info.decl(Names.termName("BigInt")).info.decl(nme.apply).alternatives).getOrElse(Nil)
-      ++ Symbols.requiredModule("scala.math.BigInt").info.decl(nme.apply).alternatives).toSet
+      ++ Symbols.requiredModule("scala.math.BigInt").info.decl(nme.apply).alternatives).toOrderedSet
 
     private val RequireMethods =
-      defn.ScalaPredefModule.info.decl(Names.termName("require")).alternatives.toSet
-        ++ getModuleIfDefinedOrNone("stainless.lang.StaticChecks").map(_.info.decl(Names.termName("require")).alternatives.toSet).getOrElse(Set.empty)
+      defn.ScalaPredefModule.info.decl(Names.termName("require")).alternatives.toOrderedSet
+        ++ getModuleIfDefinedOrNone("stainless.lang.StaticChecks").map(_.info.decl(Names.termName("require")).alternatives.toOrderedSet).getOrElse(OrderedSet.empty)
 
-    private val stainlessReplacement = mutable.Map(
+    private val stainlessReplacement = MutableOrderedMap(
       defn.ListClass -> "stainless.collection.List",
       defn.NilModule.moduleClass -> "stainless.collection.Nil",
       defn.OptionClass -> "stainless.lang.Option",
@@ -423,7 +425,7 @@ class FragmentChecker(inoxCtx: inox.Context)(using override val dottyCtx: DottyC
 
     // Types that may show up due to inference that will later cause a missing dependency error
     // should we not report an error before.
-    private val unsupportedTypes: Set[Symbol] = Set(
+    private val unsupportedTypes: Set[Symbol] = OrderedSet(
       defn.EnumClass,
       defn.SerializableClass,
       defn.ProductClass,
@@ -441,7 +443,7 @@ class FragmentChecker(inoxCtx: inox.Context)(using override val dottyCtx: DottyC
 
     private def checkType(tree: tpd.Tree, tpe: Type): Unit = {
       object Errors {
-        def empty: Errors = Errors(Set.empty, Set.empty)
+        def empty: Errors = Errors(OrderedSet.empty, OrderedSet.empty)
       }
       case class Errors(libRepls: Set[(Symbol, String)], unsupported: Set[Type]) {
         def addReplacement(ts: (Symbol, String)): Errors = copy(libRepls = libRepls + ts)
@@ -578,6 +580,35 @@ class FragmentChecker(inoxCtx: inox.Context)(using override val dottyCtx: DottyC
       res
     }
 
+    private def checkTypeTest(tree: tpd.Tree, from: Type, to: Type)(using DottyContext): Unit = {
+      val why = TypeTestsCasts.whyUncheckable(from, to, tree.span, trustTypeApplication = false)
+      if (why.nonEmpty)
+        reportError(tree.sourcePos, s"The type test for ${to.show} cannot be checked at runtime because $why.")
+    }
+
+    /** Reports the type tests of `pat`, which matches values of type `scrutinee`, that the JVM can't check. */
+    private def checkPatternTypeTests(pat: tpd.Tree, scrutinee: Type)(using ctx: DottyContext): Unit = pat match {
+      case Typed(inner, tpt) =>
+        checkTypeTest(pat, scrutinee, tpt.tpe)
+        checkPatternTypeTests(inner, tpt.tpe)
+      case Bind(_, body) => checkPatternTypeTests(body, scrutinee)
+      case Alternative(pats) => pats.foreach(checkPatternTypeTests(_, scrutinee))
+      case UnApply(fun, _, pats) =>
+        // the types of the values that the subpatterns match: the fields of a case class, or what an
+        // extractor returns in an `Option`
+        val result = fun.tpe.widen.finalResultType
+        val fields = typer.Applications.productSelectorTypes(result, pat.srcPos)
+        val optionArgs = result.baseType(defn.OptionClass) match {
+          case AppliedType(_, List(arg)) =>
+            if (pats.size == 1) List(arg) else typer.Applications.productSelectorTypes(arg, pat.srcPos)
+          case _ => Nil
+        }
+        val types = if (fields.size == pats.size) fields else if (optionArgs.size == pats.size) optionArgs else Nil
+        // a subpattern whose scrutinee type is unknown is checked against its own type, which skips its test
+        for ((p, i) <- pats.zipWithIndex) checkPatternTypeTests(p, types.lift(i).getOrElse(p.tpe.widen))
+      case _ => ()
+    }
+
     override def traverse(tree: tpd.Tree)(using ctx: DottyContext): Unit = {
       val sym = tree.symbol
       if (sym.exists) {
@@ -623,6 +654,7 @@ class FragmentChecker(inoxCtx: inox.Context)(using override val dottyCtx: DottyC
           }
 
           val template = cd.rhs.asInstanceOf[tpd.Template]
+          checkTemplateStatements(template, isObject = false)
           traverse(template.constr)
           template.body.foreach {
             case nested @ ExClassDef() if sym `is` ModuleClass =>
@@ -632,10 +664,16 @@ class FragmentChecker(inoxCtx: inox.Context)(using override val dottyCtx: DottyC
             case nested @ ExClassDef() if sym `is` Case =>
               // Case classes compare structurally, while outer instances are compared by reference
               reportError(nested.sourcePos, "Classes cannot be defined within case classes")
-            case nested @ ExClassDef() if nested.symbol `is` ModuleClass =>
-              reportError(nested.sourcePos, "Objects cannot be defined within classes or traits")
+            // Member objects (see `stainless.extraction.xlang.MemberClasses`), case objects are matched as classes above
             case nested @ ExObjectDef() if !(nested.symbol `is` Synthetic) =>
-              reportError(nested.sourcePos, "Objects cannot be defined within classes or traits")
+              if (sym `is` ModuleClass)
+                reportError(nested.sourcePos, "Objects cannot be defined within case objects")
+              else if (!sym.owner.isClass)
+                reportError(nested.sourcePos, "Objects cannot be defined within local classes")
+              else if (sym `is` Case)
+                reportError(nested.sourcePos, "Objects cannot be defined within case classes")
+              else
+                traverse(nested)
             case tr => traverse(tr)
           }
 
@@ -670,9 +708,12 @@ class FragmentChecker(inoxCtx: inox.Context)(using override val dottyCtx: DottyC
         // A type test that the JVM cannot do, on a type parameter or on the type arguments of a class, is erased:
         // its result at runtime is not the one Stainless reasons about. These are the tests scalac warns about.
         case TypeApply(Select(expr, _), List(tpt)) if sym == defn.Any_isInstanceOf =>
-          val why = TypeTestsCasts.whyUncheckable(expr.tpe, tpt.tpe, tree.span, trustTypeApplication = false)
-          if (why.nonEmpty)
-            reportError(tree.sourcePos, s"The type test for ${tpt.tpe.show} cannot be checked at runtime because $why.")
+          checkTypeTest(tree, expr.tpe, tpt.tpe)
+          traverseChildren(tree)
+
+        // The same holds of the type tests of patterns, which scalac also warns about
+        case Match(selector, cases) =>
+          for (cd <- cases) checkPatternTypeTests(cd.pat, selector.tpe.widen)
           traverseChildren(tree)
 
         case Apply(fun, args) if BigInt_ApplyMethods(sym) =>
@@ -709,13 +750,7 @@ class FragmentChecker(inoxCtx: inox.Context)(using override val dottyCtx: DottyC
           traverseChildren(tree)
 
         case tpl @ Template(_, _, _, _) =>
-          for (t <- tpl.body if !(t.isDef || t.isType || t.isEmpty || t.isInstanceOf[tpd.Import])) {
-            // `require` is allowed inside classes, but not inside objects
-            if (RequireMethods(t.symbol) && (ctx.owner `is` ModuleClass))
-              reportError(t.sourcePos, "`require` is not allowed inside object bodies.")
-            else
-              reportError(t.sourcePos, "Only definitions are allowed inside class bodies.")
-          }
+          checkTemplateStatements(tpl, isObject = ctx.owner `is` ModuleClass)
           traverse(tpl.constr)
           // We do not visit parents, as they will contain reference to synthetic classes such as Product, Serializable, etc.
           traverse(tpl.self)
@@ -725,6 +760,18 @@ class FragmentChecker(inoxCtx: inox.Context)(using override val dottyCtx: DottyC
           traverseChildren(tree)
       }
     }
+
+    /** Reports the statements of the body of a class, trait or object: they are not extracted, so they
+      * would otherwise be silently dropped, together with the assertions they may contain. A `require`
+      * is a class invariant, but it is not allowed inside objects.
+      */
+    private def checkTemplateStatements(tpl: tpd.Template, isObject: Boolean)(using DottyContext): Unit =
+      for (t <- tpl.body if !(t.isDef || t.isType || t.isEmpty || t.isInstanceOf[tpd.Import] || t.isInstanceOf[tpd.Export])) {
+        if (!RequireMethods(t.symbol))
+          reportError(t.sourcePos, "Only definitions are allowed inside class bodies.")
+        else if (isObject)
+          reportError(t.sourcePos, "`require` is not allowed inside object bodies.")
+      }
 
     private def skipTraversal(sym: Symbol): Boolean = {
       isIgnoredSymbol(sym)

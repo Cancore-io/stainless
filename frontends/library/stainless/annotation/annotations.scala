@@ -34,6 +34,12 @@ class extern extends Annotation
 @ignore
 class dropVCs extends Annotation
 
+/** Check that the precondition of the annotated function is satisfiable, with an additional
+  * verification condition, when Stainless runs with `--sat-precond=annotated`
+  * (`--sat-precond=all` checks it for all functions). */
+@ignore
+class checkSatPrecondition extends Annotation
+
 /** Don't unfold the function's body during verification. */
 @ignore
 class opaque extends Annotation
@@ -84,6 +90,14 @@ class mutable extends Annotation
   */
 @ignore @field @getter @setter @param
 class internallyMutable extends Annotation
+
+/** Used to mark a type parameter, an abstract type member or a class whose
+  * values are never compared with `==`. A type parameter or type member can
+  * then be instantiated or defined with a type that has no well-defined
+  * equality, such as `Any`.
+  */
+@ignore
+class noeq extends Annotation
 
 /** Can be used to mark a library function/class/object so that it is not
   * filtered out by the keep objects. Use the command-line option `--keep=g` to

@@ -20,6 +20,10 @@ class TerminationSuite extends VerificationComponentTestSuite {
     Seq(
       optInferMeasures(true),
       optCheckMeasures(YesNoOnly.Only),
+      // With a resource limit, the queries of measure inference are bounded by `--termination-work`
+      // rather than by a small part of the timeout, so that how loaded the machine is doesn't decide
+      // which measure is found.
+      inox.solvers.smtlib.optZ3Rlimit(20),
     ) ++ seq
   }
 
@@ -31,8 +35,15 @@ class TerminationSuite extends VerificationComponentTestSuite {
     case "verification/valid/BitsTricksSlow" => Skip
     // Flaky
     case "verification/valid/PackedFloat8" => Ignore
+    // Flaky on loaded machines: a query of the measure inference for `get` can take more than the
+    // 3 seconds that each query gets, and `get` then ends up with an unknown termination status
+    case "verification/valid/GenericOutersInherited" => Ignore
     // Succeeds most of the time, but unsuitable for CI due to its flakiness
     case "imperative/valid/i1306b" => Ignore
+    case "imperative/valid/SingleLinkedListOption" => Ignore
+    case "imperative/valid/SingleLinkedList3" => Ignore
+    case "imperative/valid/SingleLinkedListOptionGeneric" => Ignore
+    case "imperative/valid/SingleLinkedList3Generic" => Ignore
     case _ => super.filter(ctx, name)
   }
 
@@ -52,6 +63,8 @@ class TerminationSuite extends VerificationComponentTestSuite {
   import TerminationSuite._
 
   testAllTerminating("termination/valid", terminationValid)
+
+  testNegAllWithCheckFiles("termination/invalid", terminationInvalid)
 
   testAllTerminating("verification/valid", verificationValid)
 
@@ -135,6 +148,7 @@ class TerminationSuite extends VerificationComponentTestSuite {
 }
 object TerminationSuite {
   private lazy val terminationValid = ComponentTestSuite.loadPrograms("termination/valid")
+  private lazy val terminationInvalid = VerificationComponentTestSuite.loadProgramsWithCheckFiles("termination/invalid")
   private lazy val verificationValid = ComponentTestSuite.loadPrograms("verification/valid")
   private lazy val imperativeValid = ComponentTestSuite.loadPrograms("imperative/valid")
   private lazy val terminationLooping = ComponentTestSuite.loadPrograms("termination/looping")

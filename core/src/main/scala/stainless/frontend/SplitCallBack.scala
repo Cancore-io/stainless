@@ -3,6 +3,10 @@
 package stainless
 package frontend
 
+import inox.collections.*
+
+import scala.collection.mutable.LinkedHashSet
+
 import stainless.utils.LibraryFilter
 import extraction.xlang.{TreeSanitizer, trees as xt}
 import extraction.utils.ConcurrentCache
@@ -10,8 +14,6 @@ import extraction.utils.DebugSymbols
 import utils.{CheckFilter, JsonUtils}
 
 import scala.collection.mutable.{ListBuffer, Set as MutableSet}
-import io.circe.*
-import io.circe.syntax.*
 import stainless.extraction.ExtractionFailed
 
 import java.io.File
@@ -79,7 +81,7 @@ class SplitCallBack(components: Seq[Component])(using override val context: inox
 
     processSymbols(symbols)
 
-    if (report != null) report = report.filter(recentIdentifiers.toSet)
+    if (report != null) report = report.filter(recentIdentifiers.toOrderedSet)
     recentIdentifiers.clear()
     toProcess.clear()
   }
@@ -119,10 +121,10 @@ class SplitCallBack(components: Seq[Component])(using override val context: inox
   private var report: Report = scala.compiletime.uninitialized
 
   /** Set of classes/functions seen during the last callback cycle. */
-  private val recentIdentifiers = MutableSet[Identifier]()
+  private val recentIdentifiers = LinkedHashSet[Identifier]()
 
   /** Set of functions that still need to be processed. */
-  private val toProcess = MutableSet[Identifier]()
+  private val toProcess = LinkedHashSet[Identifier]()
 
   /** Current set of symbols */
   private var symbols = xt.NoSymbols
@@ -137,25 +139,23 @@ class SplitCallBack(components: Seq[Component])(using override val context: inox
   /******************* Internal Helpers ***********************************************************/
 
   private def processSymbols(syms: xt.Symbols): Unit = {
-    val ignoreFlags = Set("library", "synthetic")
-    def shouldProcess(id: Identifier): Set[Identifier] = {
-      if (syms.getFunction(id).flags.exists(f => ignoreFlags contains f.name))
-        Set()
-      else {
-        val mutuallyRecursiveDeps =
-          syms.dependencies(id)
-            .filter(syms.lookupFunction(_).nonEmpty)
-            .filter(id2 => syms.dependencies(id2).contains(id))
-        this.synchronized {
-          val res = (mutuallyRecursiveDeps + id).filter(toProcess)
-          toProcess -= id
-          toProcess --= mutuallyRecursiveDeps
-          res
-        }
-      }
-    }
+    val ignoreFlags = OrderedSet("library", "synthetic")
     reportProgress("Preprocessing the symbols...")
-    processFunctions(syms.functions.keys.flatMap(shouldProcess).toSet, syms)
+    // Each function is processed with the functions it is mutually recursive with. The strongly connected
+    // components are computed once, since computing the dependencies of every dependency of every function
+    // is quadratic in the size of the program.
+    val components: Map[Identifier, Set[Identifier]] =
+      syms.dependencyGraph.stronglyConnectedComponents.N.flatMap(scc => scc.map(_ -> scc)).toOrderedMap
+    val ids = syms.functions.keySet
+      .filterNot(id => syms.getFunction(id).flags.exists(f => ignoreFlags contains f.name))
+      .flatMap(id => components.getOrElse(id, OrderedSet(id)).filter(syms.lookupFunction(_).nonEmpty) + id)
+      .toOrderedSet
+    val toRun = this.synchronized {
+      val res = ids.filter(toProcess)
+      toProcess --= ids
+      res
+    }
+    processFunctions(toRun, syms)
   }
 
   private def processFunctions(ids: Set[Identifier], syms: xt.Symbols): Unit = {

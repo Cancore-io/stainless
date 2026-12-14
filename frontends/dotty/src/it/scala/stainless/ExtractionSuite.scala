@@ -11,7 +11,7 @@ import scala.util.{Failure, Success, Try}
 
 /** Subclass are only meant to call [[testExtractAll]] and [[testRejectAll]] on
   *  the relevant directories. */
-abstract class ExtractionSuite extends AnyFunSpec with inox.ResourceUtils with InputUtils {
+abstract class ExtractionSuite extends AnyFunSpec with inox.ResourceUtils with InputUtils with Sharded {
 
   def options: Seq[inox.OptionValue[?]] = Seq()
 
@@ -126,6 +126,9 @@ abstract class ExtractionSuite extends AnyFunSpec with inox.ResourceUtils with I
           case Success(()) =>
             reporter.allErrors
           case Failure(e: (ExtractionError | SanitizationError)) =>
+            reporter.allErrors
+          case Failure(extraction.ExtractionFailed()) =>
+            // The errors have already been reported
             reporter.allErrors
           case Failure(e: extraction.MalformedStainlessCode) =>
             reporter.error(e.tree.getPos, e.msg)
