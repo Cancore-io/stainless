@@ -118,12 +118,16 @@ To get started with using Stainless, see videos:
 
 There is also a [Stainless EPFL Page](https://stainless.epfl.ch) which hosts a mirror of the GitHub repository.
 
+## Cancore fork notes
+
+- **Releases (no Maven Central):** Unlike upstream `epfl-lara/stainless`, Cancore fork releases (`vX.Y.Z-cancore.N`, built from `damlaudit` via `stainless-release.yml`) are published only as GitHub Releases archives with `SHA256SUMS` and are **not** published to Maven Central.
+
 ## Running CI on your personal runner (CAN-2942)
 
-`stainless-CI.yml`, `stainless-lite-bolts.yml` and `stainless-nightly.yml` can run on your own self-hosted runner instead of the shared pool. Start one with gitops [`tools/personal-runner`](https://github.com/Cancore-io/gitops/blob/dev/tools/personal-runner/README.md), push your branch, then:
+`stainless-nightly.yml` and `stainless-release.yml` can run on your own self-hosted runner instead of the shared pool (`stainless-CI.yml` runs on GitHub-hosted `ubuntu-latest` since v0.11.4). Start one with gitops [`tools/personal-runner`](https://github.com/Cancore-io/gitops/blob/dev/tools/personal-runner/README.md), push your branch, then:
 
 ```bash
-gh workflow run stainless-CI.yml -R Cancore-io/stainless --ref <branch> -f runner=personal
+gh workflow run stainless-nightly.yml -R Cancore-io/stainless --ref <branch> -f runner=personal
 ```
 
 PR, push and scheduled runs always go to the pool (`[self-hosted, linux]`); only a manual run with `runner=personal` goes to the runner of whoever dispatched it, and a re-run goes to the runner of whoever re-ran it (`github.triggering_actor`).
