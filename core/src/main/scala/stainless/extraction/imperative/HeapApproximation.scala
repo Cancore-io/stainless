@@ -81,7 +81,19 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
   }
 
   /** A node of the heap: a variable, a value, one of its slots, an element set or a location. */
-  sealed abstract class HeapObject {
+  /** Caches the structural hash of an immutable case class, which holds types and expressions that are costly to hash again.
+   * The heap analysis keys its maps and sets by these objects.
+   */
+  sealed trait CachedHash extends Product {
+    private var cachedHash: Int = 0
+
+    override def hashCode: Int = {
+      if (cachedHash == 0) cachedHash = scala.util.hashing.MurmurHash3.caseClassHash(this)
+      cachedHash
+    }
+  }
+
+  sealed abstract class HeapObject extends CachedHash {
     /** Whether this object is an opaque location. */
     def isOpaque: Boolean = this.isInstanceOf[HeapOpaqueLocation]
 
@@ -194,9 +206,13 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
       case HeapOriginalValue(slot) => slot.tpe
     }
 
-    /** Whether this value may be of type `target`, as far as its type tells: unless both are classes, neither deriving from the other. */
-    def canBe(target: Type)(using Symbols): Boolean = (resolveType.getType, target.getType) match {
-      case (own: ClassType, other: ClassType) => own.id == other.id || own.tcd.ancestors.exists(_.id == other.id) || other.tcd.ancestors.exists(_.id == own.id)
+    /** Whether this value may be of type `target`, as far as its type tells: unless both are classes that no class derives from,
+     * such as two traits that a case class extends both.
+     */
+    def canBe(target: Type)(using symbols: Symbols): Boolean = (resolveType.getType, target.getType) match {
+      case (own: ClassType, other: ClassType) =>
+        val ownCd = symbols.getClass(own.id)
+        (ownCd +: ownCd.descendants).exists(cd => cd.id == other.id || cd.ancestors.exists(_.id == other.id))
       case _ => true
     }
   }
@@ -363,7 +379,7 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
   case class HeapScopedObject(scope: Int, value: HeapObject)
 
   /** What an object points to: nothing, one object, one of several objects, or a choice depending on a condition. */
-  sealed abstract class HeapReference {
+  sealed abstract class HeapReference extends CachedHash {
     /** Points to the targets of both references. */
     def union(other: HeapReference): HeapReference
 
@@ -627,7 +643,7 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
   }
 
   /** A conjunction of choices, each a condition with the value it must have. */
-  case class HeapTargetCondition(choices: Seq[(Expr, Boolean)]) {
+  case class HeapTargetCondition(choices: Seq[(Expr, Boolean)]) extends CachedHash {
     /** Whether both conjunctions require some condition to have opposite values, so that they never hold together. */
     def isDisjoint(other: HeapTargetCondition): Boolean =
       choices.exists { case (condition, holds) => other.choices.contains(condition -> !holds) }
@@ -668,7 +684,7 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
   }
 
   /** A value pointed to, with the conditions under which it is. */
-  case class HeapTarget(conditions: Set[HeapTargetCondition], value: HeapValue) {
+  case class HeapTarget(conditions: Set[HeapTargetCondition], value: HeapValue) extends CachedHash {
     /** The same value, under other conditions. */
     def withConditions(conditions: Set[HeapTargetCondition]): HeapTarget = copy(conditions = conditions)
   }

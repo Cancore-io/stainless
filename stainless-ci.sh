@@ -6,14 +6,20 @@ Usage: stainless-ci.sh [options]
 
   -h | -help               Print this message
   --bolts-dir       <DIR>  Directory where bolts is located (default: clones from GitHub).
-  --bolts-project   <DIR>  Only verify this bolts project, such as qoi (default: all of them).
-  --fast-bolts             Verify all the bolts projects but the heavy ones, QOI and ZipLex.
+  --bolts           <SETS> The sets of bolts projects to verify, separated by commas (default: all):
+                             fast    all the projects but the heavy ones, QOI and ZipLex
+                             ziplex  the ZipLex project
+                             qoi     the QOI project
+                             all     all the projects
+                           For instance, --bolts fast,ziplex verifies everything but QOI.
+  --bolts-project   <DIR>  Only verify this bolts project, such as qoi (overrides --bolts).
+  --fast-bolts             Same as --bolts fast.
   --build-only             Only build the project, do not run tests.
   --skip-build             Do not build the project (saves time if the build is already up-to-date).
   --skip-bolts             Do not run the Bolts benchmarks.
   --skip-sbt-plugin        Do not run the sbt plugin tests.
   --skip-tests             Do not run the unit and integration tests.
-  --install-solvers <DIR>  Install the solvers required for the tests (cvc5, CVC4, and z3) FOR LINUX.
+  --install-solvers <DIR>  Install the solvers pinned in inox/solvers.json, for the tests (Linux x86_64, macOS ARM64).
 
 EOM
 }
@@ -45,7 +51,8 @@ mkdir -p $JAVA_OPTS_TMP_DIR
 chmod 777 $JAVA_OPTS_TMP_DIR
 SBT_DIR=$ROOT_DIR/temp  # make better later
 SBT=${SBT_DIR}/sbt/bin/sbt 
-FAST_BOLTS=false
+# The sets of bolts projects to verify: see --bolts
+BOLTS_SETS=all
 
 # First parse the options
 while [[ $# -gt 0 ]]; do
@@ -56,8 +63,13 @@ while [[ $# -gt 0 ]]; do
       usage
       exit 0
       ;;
+    --bolts)
+      BOLTS_SETS="$2"
+      shift # past argument
+      shift # past value
+      ;;
     --fast-bolts)
-      FAST_BOLTS=true
+      BOLTS_SETS=fast
       shift # past argument
       ;;
     --bolts-dir)
@@ -102,33 +114,35 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Download the solvers
+# The arguments of bin/external-tests.sh for each set of bolts projects to verify, one set per line
+BOLTS_RUNS=()
+if [ -n "$BOLTS_PROJECT" ]; then
+  BOLTS_RUNS+=("--bolts-project $BOLTS_PROJECT")
+else
+  IFS=',' read -r -a BOLTS_SET_NAMES <<< "$BOLTS_SETS"
+  if [ ${#BOLTS_SET_NAMES[@]} -eq 0 ]; then
+    echo "--bolts needs at least one set of projects"
+    usage
+    exit 1
+  fi
+  for set in "${BOLTS_SET_NAMES[@]}"; do
+    case $set in
+      fast)   BOLTS_RUNS+=("--fast-bolts") ;;
+      ziplex) BOLTS_RUNS+=("--bolts-project lexers/regex/ziplex") ;;
+      qoi)    BOLTS_RUNS+=("--bolts-project qoi") ;;
+      all)    BOLTS_RUNS+=("") ;;
+      *)
+        echo "Unknown set of bolts projects: '$set'"
+        usage
+        exit 1
+        ;;
+    esac
+  done
+fi
+
+# Download the solvers that Inox pins in inox/solvers.json, checked against their SHA-256
 if [ -n "$SOLVERS_DIR" ]; then
-  TEMP_DIR="temp"
-  rm -rf "$TEMP_DIR"
-  mkdir -p "$SOLVERS_DIR"
-  mkdir -p "$TEMP_DIR"
-  # cvc5
-  wget https://github.com/cvc5/cvc5/releases/download/cvc5-1.4.2/cvc5-Linux-x86_64-static.zip -O "$TEMP_DIR/downloaded.zip" -q
-  unzip "$TEMP_DIR/downloaded.zip" -d "$TEMP_DIR"
-  CVC5_DIR=$(ls "$TEMP_DIR" | grep cvc5)
-  mv "$TEMP_DIR/$CVC5_DIR/bin/cvc5" "$SOLVERS_DIR/cvc5"
-  chmod +x "$SOLVERS_DIR/cvc5"
-  rm -rf "$TEMP_DIR"
-  
-  # CVC4
-  wget https://github.com/CVC4/CVC4-archived/releases/download/1.8/cvc4-1.8-x86_64-linux-opt -O "$SOLVERS_DIR/cvc4" -q
-  chmod +x "$SOLVERS_DIR/cvc4"
-
-  # z3
-  mkdir -p "$TEMP_DIR"
-  wget https://github.com/Z3Prover/z3/releases/download/z3-5.4.1/z3-5.4.1-x64-glibc-2.39.zip -O "$TEMP_DIR/downloaded.zip" -q
-  unzip "$TEMP_DIR/downloaded.zip" -d "$TEMP_DIR"
-  Z3_DIR=$(ls "$TEMP_DIR" | grep z3)
-  mv "$TEMP_DIR/$Z3_DIR/bin/z3" "$SOLVERS_DIR/z3"
-  chmod +x "$SOLVERS_DIR/z3"
-  rm -rf "$TEMP_DIR"
-
+  "$(dirname "$0")/inox/scripts/fetch-solvers.sh" "$SOLVERS_DIR" || exit 1
   echo "************** Solvers Installed **************"
   exit 0
 fi
@@ -187,22 +201,22 @@ fi
 if [ "$SKIP_BOLTS" = true ]; then
   echo "************** Skipping Bolts tests **************"
 else
-  BOLTS_ARGS=(--skip-build)
-  if [ -n "$BOLTS_DIR" ]; then
-    BOLTS_ARGS+=(--bolts-dir "$BOLTS_DIR")
-  fi
-  if [ -n "$BOLTS_PROJECT" ]; then
-    echo "Only verifying the bolts project $BOLTS_PROJECT"
-    BOLTS_ARGS+=(--bolts-project "$BOLTS_PROJECT")
-  elif [ "$FAST_BOLTS" = true ]; then
-    echo "Verifying all the bolts projects but QOI and ZipLex"
-    BOLTS_ARGS+=(--fast-bolts)
-  fi
-  bash bin/external-tests.sh "${BOLTS_ARGS[@]}"
-  if [ $? -ne 0 ]; then
-    echo "Bolts benchmarks failed"
-    exit 1
-  fi
+  for run in "${BOLTS_RUNS[@]}"; do
+    BOLTS_ARGS=(--skip-build)
+    if [ -n "$BOLTS_DIR" ]; then
+      BOLTS_ARGS+=(--bolts-dir "$BOLTS_DIR")
+    fi
+    # Not quoted: one word per argument
+    BOLTS_ARGS+=($run)
+    echo "************** Bolts: bin/external-tests.sh ${BOLTS_ARGS[*]} **************"
+    # bolts' run-tests.sh deletes the directory when it is done, and the next set needs it
+    mkdir -p "$JAVA_OPTS_TMP_DIR"
+    bash bin/external-tests.sh "${BOLTS_ARGS[@]}"
+    if [ $? -ne 0 ]; then
+      echo "Bolts benchmarks failed"
+      exit 1
+    fi
+  done
 fi
 
 # Run sbt scripted 

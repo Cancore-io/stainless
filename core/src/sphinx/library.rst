@@ -99,8 +99,8 @@ which instruct Stainless to handle some functions or objects in a specialized wa
 +---------------------------+----------------------------------------------------------------+
 | ``@internallyMutable``    | Mark a private constructor field whose mutation is not         |
 |                           | observable from outside its class, e.g. a cache, so that       |
-|                           | methods with a ``sameAs`` postcondition can be used as pure    |
-|                           | functions. See :ref:`internally-mutable-objects`.              |
+|                           | methods with a ``sameAs`` postcondition can be used as their   |
+|                           | reference function. See :ref:`internally-mutable-objects`.     |
 +---------------------------+----------------------------------------------------------------+
 | ``@ignore``               | Ignore this definition when extracting Stainless trees.        |
 |                           | This annotation is useful to define functions                  |
@@ -111,6 +111,12 @@ which instruct Stainless to handle some functions or objects in a specialized wa
 |                           | cannot be understood by Stainless, eg. because it comes from   |
 |                           | an external library, the JDK, or some other code which         |
 |                           | does not understand.                                           |
++---------------------------+----------------------------------------------------------------+
+| ``@gencVisible``          | Keep an ``@ignore`` or ``@extern`` definition for GenC:        |
+|                           | verification removes ``@ignore @gencVisible`` functions and    |
+|                           | constructor fields, and only uses the contracts of             |
+|                           | ``@extern @gencVisible`` functions, while GenC compiles them.  |
+|                           | See :ref:`genc-visible`.                                       |
 +---------------------------+----------------------------------------------------------------+
 | ``@inline``               | Inline this function. Stainless will refuse to inline          |
 |                           | (mutually) recursive functions.                                |
@@ -350,7 +356,7 @@ Methods of these classes are mapped to specialized trees within SMT solvers.
 For code generation, we rely on Java Sets and Maps.
 
 The API of these classes is a subset of the Scala API and can be found
-in the :doc:`purescala` section.
+in the :doc:`verifiablescala` section.
 
 Additionally, the following functions for Sets are provided in the
 ``stainless.collection`` package:
