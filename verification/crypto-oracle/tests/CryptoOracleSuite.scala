@@ -1,7 +1,5 @@
 package stainless.cryptooracle
 
-import io.circe.Json
-import io.circe.parser.parse
 import org.scalatest.funsuite.AnyFunSuite
 
 import java.math.BigInteger
@@ -64,7 +62,7 @@ class CryptoOracleSuite extends AnyFunSuite {
       assert(toHex(digest) == str(v, "message_hash"), v)
       val e = new BigInteger(1, digest)
       for (z <- Seq(k, r, s)) assert(z.signum > 0 && z.compareTo(c.n) < 0, v)
-      val q = point(v.hcursor.downField("public_key").focus.get)
+      val q = point(v("public_key"))
       assert(c.mul(d, c.g) == q, s"public key: $v")
       assert(c.mul(k, c.g).get._1.mod(c.n) == r, s"r != ([k]G).x mod n: $v")
       assert(s.multiply(k).subtract(e.add(d.multiply(r))).mod(c.n).signum == 0, s"ECDSA equation: $v")
@@ -172,23 +170,23 @@ object CryptoOracleSuite {
   )
 
   // vectors/ is a test resource directory (see build.sbt), so the suite does not depend on the cwd.
-  def load(name: String): Seq[Json] = {
+  def load(name: String): Seq[ujson.Value] = {
     val url = Option(getClass.getResource("/" + name)).getOrElse(throw new AssertionError(s"missing vector file $name"))
     val src = Source.fromURL(url, "UTF-8")
-    try parse(src.mkString).fold(throw _, _.asArray.get) finally src.close()
+    try ujson.read(src.mkString).arr.toSeq finally src.close()
   }
 
-  def isNull(v: Json, key: String): Boolean = v.hcursor.downField(key).focus.forall(_.isNull)
-  def str(v: Json, key: String): String = v.hcursor.get[String](key).fold(throw _, identity)
-  def bool(v: Json, key: String): Boolean = v.hcursor.get[Boolean](key).fold(throw _, identity)
-  def point(v: Json): Point = if (v.isNull) None else Some((hex(str(v, "x")), hex(str(v, "y"))))
+  def isNull(v: ujson.Value, key: String): Boolean = v.obj.get(key).forall(_.isNull)
+  def str(v: ujson.Value, key: String): String = v(key).str
+  def bool(v: ujson.Value, key: String): Boolean = v(key).bool
+  def point(v: ujson.Value): Point = if (v.isNull) None else Some((hex(str(v, "x")), hex(str(v, "y"))))
 
-  def checkCurveVectors(vs: Seq[Json]): Int = {
+  def checkCurveVectors(vs: Seq[ujson.Value]): Int = {
     assert(vs.nonEmpty, "no curve vectors")
     for (v <- vs) {
       val c = Curves(str(v, "curve"))
-      def pt(key: String) = point(v.hcursor.downField(key).focus.get)
-      for (key <- Seq("p", "q") if v.hcursor.downField(key).succeeded) assert(c.onCurve(pt(key)), s"input not on curve: $v")
+      def pt(key: String) = point(v(key))
+      for (key <- Seq("p", "q") if v.obj.contains(key)) assert(c.onCurve(pt(key)), s"input not on curve: $v")
       val got = str(v, "op") match {
         case "mul" => c.mul(hex(str(v, "k")), c.g)
         case "add" => c.add(pt("p"), pt("q"))
@@ -196,7 +194,7 @@ object CryptoOracleSuite {
       assert(got == pt("result"), s"recomputation differs from oracle: $v")
       assert(c.onCurve(got), s"result not on curve: $v")
       // Edge-case invariants checked directly, not via the stored result.
-      v.hcursor.get[String]("name").toOption.foreach {
+      v.obj.get("name").flatMap(_.strOpt).foreach {
         case "inverse_P_plus_negP" => assert(pt("q") == c.neg(pt("p")) && got.isEmpty, v)
         case "order_mult_n_minus_1_G_eq_negG" => assert(got == c.neg(c.g), v)
         case "order_mult_nG" => assert(got.isEmpty, v)
