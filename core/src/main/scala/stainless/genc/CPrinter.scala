@@ -283,12 +283,11 @@ class CPrinter(
       c"{ ${nary(values, sep = ", ")} }"
 
     // The bound of a VLA must be positive, so an empty array gets a buffer of one (unused) element
-    case DeclArrayVLA(id, base, length, defaultExpr) =>
-      val i = FreshId("i")
+    case DeclArrayVLA(id, base, length, index, defaultExpr) =>
       c"""|$base $id[$length > 0 ? $length : 1];
-          |${Decl(i, Primitive(Int32Type), None)};
-          |for ($i = 0; $i < $length; ++$i) {
-          |    $id[$i] = $defaultExpr;
+          |${Decl(index, Primitive(Int32Type), None)};
+          |for ($index = 0; $index < $length; ++$index) {
+          |    $id[$index] = $defaultExpr;
           |}"""
 
     case StructInit(struct, values) =>
@@ -353,6 +352,8 @@ class CPrinter(
       c"goto $label"
 
     case Break => c"break"
+
+    case Continue => c"continue"
 
     case Return(Lit(UnitLit)) => c"return"
     case Return(value) => c"return $value"
@@ -445,7 +446,7 @@ class CPrinter(
 
 
   /** Hardcoded list of required include files from C standard library **/
-  private lazy val includes_ = OrderedSet("assert.h", "stdbool.h", "stdint.h", "stddef.h", "string.h") map Include.apply
+  private lazy val includes_ = OrderedSet.from(CPrinter.requiredIncludes) map Include.apply
 
   private def buildIncludes(includes: Set[Include]): Seq[String] =
     (includes_ ++ includes).toSeq.sortBy(_.file).map(i => s"#include <${i.file}>") ++
@@ -502,6 +503,11 @@ class CPrinter(
 }
 
 object CPrinter {
+
+  /** The headers of the C standard library that every generated file includes. The generated C file also
+    * includes `limits.h`.
+    */
+  val requiredIncludes: Seq[String] = Seq("assert.h", "stdbool.h", "stdint.h", "stddef.h", "string.h")
 
   /** The signature of a manually defined function (`@cCode.function`): its `code` up to the last token
     * before the `{` that opens its body.

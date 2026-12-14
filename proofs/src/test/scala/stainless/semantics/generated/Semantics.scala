@@ -44,6 +44,7 @@ object Semantics {
   final case class BagV(base: Type, entries: List[BagEntry]) extends Value
   final case class MapV(keys: Type, values: Type, entries: List[MapEntry], default: Value) extends Value
   final case class ADTV(ctor: Id, tps: List[Type], args: List[Value]) extends Value
+  final case class PropV(term: Expr, env: Env) extends Value
   final case class ArrayV(elems: List[Value]) extends Value
 
   final case class BagEntry(elem: Value, count: BigInt)
@@ -180,8 +181,16 @@ object Semantics {
   final case class MapApply(map: Expr, key: Expr) extends Expr
   final case class MapUpdated(map: Expr, key: Expr, value: Expr) extends Expr
   final case class MapMerge(mask: Expr, map1: Expr, map2: Expr) extends Expr
+  final case class PropAnd(exprs: List[Expr]) extends Expr
+  final case class PropOr(exprs: List[Expr]) extends Expr
+  final case class PropImplies(lhs: Expr, rhs: Expr) extends Expr
+  final case class PropNot(expr: Expr) extends Expr
+  final case class PropEquals(lhs: Expr, rhs: Expr) extends Expr
+  final case class PropIf(cond: Expr, thenn: Expr, elze: Expr) extends Expr
+  final case class PropAssume(pred: Expr, body: Expr) extends Expr
+  final case class ExtEquals(lhs: Expr, rhs: Expr) extends Expr
   final case class NoTree() extends Expr
-  final case class Choose(res: Id, tps: List[Type], tpe: Type, pred: Expr) extends Expr
+  final case class Choose(res: Id, tps: List[Type], args: List[Expr], tpe: Type, pred: Expr) extends Expr
   final case class Require(pred: Expr, body: Expr) extends Expr
   final case class Annotated(body: Expr) extends Expr
   final case class Ensuring(body: Expr, res: Id, post: Expr) extends Expr
@@ -216,7 +225,11 @@ object Semantics {
   final case class NoFunctionEquality() extends FunctionEquality
   final case class ExtensionalEquality() extends FunctionEquality
 
-  final case class Program(functions: List[FunDef], constructors: List[Constructor], sorts: List[Sort], interpretations: List[Interpretation], equality: FunctionEquality)
+  sealed abstract class FunctionTypes
+  final case class PartialFunctions() extends FunctionTypes
+  final case class TotalFunctions() extends FunctionTypes
+
+  final case class Program(functions: List[FunDef], constructors: List[Constructor], sorts: List[Sort], interpretations: List[Interpretation], equality: FunctionEquality, function_types: FunctionTypes)
 
   final case class Binding(id: Id, value: Value)
 
@@ -410,7 +423,7 @@ object Semantics {
         OutOfFuel()
       } else {
         ((v_P) match {
-          case Program(fs, _, _, _, _) => lookup_fun(fs, f) match {
+          case Program(fs, _, _, _, _, _) => lookup_fun(fs, f) match {
               case Ok(fd) => ((fd) match {
                 case FunDef(_, tparams, params, body) => bind_all(params, vs) match {
                     case Ok(bs) => eval(v_P, (fuel - BigInt(1)), Env(bind_types(tparams, tps, tenv), bs), body)
@@ -456,14 +469,14 @@ object Semantics {
       case Lambda(params, body) =>
         Ok(ClosureV(params, body, env))
       case Forall(params, body) =>
-        forall_result(v_P, fuel, env, params, body)
+        Ok(PropV(e, env))
       case UninterpretedCall(f, tps, args) =>
         eval_list(v_P, fuel, env, args) match {
           case Ok(vs) => (if ((fuel <= BigInt(0))) {
             OutOfFuel()
           } else {
             ((v_P) match {
-              case Program(_, _, _, is, _) => lookup_interpretation(is, f, resolve_all(env_types(env), tps)) match {
+              case Program(_, _, _, is, _, _) => lookup_interpretation(is, f, resolve_all(env_types(env), tps)) match {
                   case Ok(i) => ((i) match {
                     case Interpretation(_, _, params, body) => bind_all(params, vs) match {
                         case Ok(bs) => eval(v_P, (fuel - BigInt(1)), Env(Nil(), bs), body)
@@ -542,7 +555,7 @@ object Semantics {
         eval(v_P, fuel, env, adt) match {
           case Ok(v) => ((v) match {
             case ADTV(c, _, vs) => ((v_P) match {
-                case Program(_, cs, _, _, _) => lookup_ctor(cs, c) match {
+                case Program(_, cs, _, _, _, _) => lookup_ctor(cs, c) match {
                     case Ok(k) => ((k) match {
                       case Constructor(_, _, fields) => select_field(fields, vs, sel)
                     })
@@ -558,7 +571,7 @@ object Semantics {
       case Equals(lhs, rhs) =>
         eval(v_P, fuel, env, lhs) match {
           case Ok(a) => eval(v_P, fuel, env, rhs) match {
-            case Ok(b) => value_eq(v_P, a, b) match {
+            case Ok(b) => value_eq(v_P, fuel, a, b) match {
               case Ok(same) => Ok(BoolV(same))
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
@@ -1190,7 +1203,7 @@ object Semantics {
         }
       case FiniteSet(es, base) =>
         eval_list(v_P, fuel, env, es) match {
-          case Ok(vs) => set_insert_all(v_P, Nil(), vs) match {
+          case Ok(vs) => set_insert_all(v_P, fuel, Nil(), vs) match {
             case Ok(xs) => Ok(SetV(resolve(env_types(env), base), xs))
             case Stuck() => Stuck()
             case OutOfFuel() => OutOfFuel()
@@ -1201,7 +1214,7 @@ object Semantics {
       case SetAdd(set, elem) =>
         eval_set(v_P, fuel, env, set) match {
           case Ok(s) => eval(v_P, fuel, env, elem) match {
-            case Ok(v) => set_insert(v_P, set_elems(s), v) match {
+            case Ok(v) => set_insert(v_P, fuel, set_elems(s), v) match {
               case Ok(ys) => Ok(set_with(s, ys))
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
@@ -1215,7 +1228,7 @@ object Semantics {
       case ElementOfSet(elem, set) =>
         eval(v_P, fuel, env, elem) match {
           case Ok(v) => eval_set(v_P, fuel, env, set) match {
-            case Ok(s) => set_contains(v_P, set_elems(s), v) match {
+            case Ok(s) => set_contains(v_P, fuel, set_elems(s), v) match {
               case Ok(in) => Ok(BoolV(in))
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
@@ -1229,7 +1242,7 @@ object Semantics {
       case SubsetOf(lhs, rhs) =>
         eval_set(v_P, fuel, env, lhs) match {
           case Ok(s) => eval_set(v_P, fuel, env, rhs) match {
-            case Ok(u) => subset(v_P, set_elems(s), set_elems(u)) match {
+            case Ok(u) => subset(v_P, fuel, set_elems(s), set_elems(u)) match {
               case Ok(sub) => Ok(BoolV(sub))
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
@@ -1243,7 +1256,7 @@ object Semantics {
       case SetIntersection(lhs, rhs) =>
         eval_set(v_P, fuel, env, lhs) match {
           case Ok(s) => eval_set(v_P, fuel, env, rhs) match {
-            case Ok(u) => set_filter(v_P, set_elems(s), set_elems(u), true) match {
+            case Ok(u) => set_filter(v_P, fuel, set_elems(s), set_elems(u), true) match {
               case Ok(zs) => Ok(set_with(s, zs))
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
@@ -1257,7 +1270,7 @@ object Semantics {
       case SetUnion(lhs, rhs) =>
         eval_set(v_P, fuel, env, lhs) match {
           case Ok(s) => eval_set(v_P, fuel, env, rhs) match {
-            case Ok(u) => set_insert_all(v_P, set_elems(s), set_elems(u)) match {
+            case Ok(u) => set_insert_all(v_P, fuel, set_elems(s), set_elems(u)) match {
               case Ok(zs) => Ok(set_with(s, zs))
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
@@ -1271,7 +1284,7 @@ object Semantics {
       case SetDifference(lhs, rhs) =>
         eval_set(v_P, fuel, env, lhs) match {
           case Ok(s) => eval_set(v_P, fuel, env, rhs) match {
-            case Ok(u) => set_filter(v_P, set_elems(s), set_elems(u), false) match {
+            case Ok(u) => set_filter(v_P, fuel, set_elems(s), set_elems(u), false) match {
               case Ok(zs) => Ok(set_with(s, zs))
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
@@ -1291,8 +1304,8 @@ object Semantics {
       case BagAdd(bag, elem) =>
         eval_bag(v_P, fuel, env, bag) match {
           case Ok(b) => eval(v_P, fuel, env, elem) match {
-            case Ok(v) => bag_get(v_P, bag_entries(b), v) match {
-              case Ok(n) => bag_set(v_P, bag_entries(b), v, (n + BigInt(1))) match {
+            case Ok(v) => bag_get(v_P, fuel, bag_entries(b), v) match {
+              case Ok(n) => bag_set(v_P, fuel, bag_entries(b), v, (n + BigInt(1))) match {
                 case Ok(ys) => Ok(bag_with(b, ys))
                 case Stuck() => Stuck()
                 case OutOfFuel() => OutOfFuel()
@@ -1309,7 +1322,7 @@ object Semantics {
       case MultiplicityInBag(elem, bag) =>
         eval(v_P, fuel, env, elem) match {
           case Ok(v) => eval_bag(v_P, fuel, env, bag) match {
-            case Ok(b) => bag_get(v_P, bag_entries(b), v) match {
+            case Ok(b) => bag_get(v_P, fuel, bag_entries(b), v) match {
               case Ok(n) => Ok(IntV(n))
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
@@ -1323,7 +1336,7 @@ object Semantics {
       case BagIntersection(lhs, rhs) =>
         eval_bag(v_P, fuel, env, lhs) match {
           case Ok(b) => eval_bag(v_P, fuel, env, rhs) match {
-            case Ok(c) => bag_merge(v_P, IntersectionOp(), Nil(), bag_entries(b), bag_entries(c)) match {
+            case Ok(c) => bag_merge(v_P, fuel, IntersectionOp(), Nil(), bag_entries(b), bag_entries(c)) match {
               case Ok(zs) => Ok(bag_with(b, zs))
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
@@ -1337,7 +1350,7 @@ object Semantics {
       case BagUnion(lhs, rhs) =>
         eval_bag(v_P, fuel, env, lhs) match {
           case Ok(b) => eval_bag(v_P, fuel, env, rhs) match {
-            case Ok(c) => bag_add_all(v_P, bag_entries(b), bag_entries(c)) match {
+            case Ok(c) => bag_add_all(v_P, fuel, bag_entries(b), bag_entries(c)) match {
               case Ok(zs) => Ok(bag_with(b, zs))
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
@@ -1351,7 +1364,7 @@ object Semantics {
       case BagDifference(lhs, rhs) =>
         eval_bag(v_P, fuel, env, lhs) match {
           case Ok(b) => eval_bag(v_P, fuel, env, rhs) match {
-            case Ok(c) => bag_merge(v_P, DifferenceOp(), Nil(), bag_entries(b), bag_entries(c)) match {
+            case Ok(c) => bag_merge(v_P, fuel, DifferenceOp(), Nil(), bag_entries(b), bag_entries(c)) match {
               case Ok(zs) => Ok(bag_with(b, zs))
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
@@ -1376,7 +1389,7 @@ object Semantics {
         eval(v_P, fuel, env, map) match {
           case Ok(m) => eval(v_P, fuel, env, key) match {
             case Ok(k) => ((m) match {
-              case MapV(_, _, xs, d) => map_get(v_P, xs, k, d)
+              case MapV(_, _, xs, d) => map_get(v_P, fuel, xs, k, d)
               case _ => Stuck()
             })
             case Stuck() => Stuck()
@@ -1390,7 +1403,7 @@ object Semantics {
           case Ok(m) => eval(v_P, fuel, env, key) match {
             case Ok(k) => eval(v_P, fuel, env, value) match {
               case Ok(v) => ((m) match {
-                case MapV(kt, vt, xs, d) => map_put(v_P, xs, k, v) match {
+                case MapV(kt, vt, xs, d) => map_put(v_P, fuel, xs, k, v) match {
                     case Ok(ys) => Ok(MapV(kt, vt, ys, d))
                     case Stuck() => Stuck()
                     case OutOfFuel() => OutOfFuel()
@@ -1412,8 +1425,8 @@ object Semantics {
             case Ok(m1) => eval(v_P, fuel, env, map2) match {
               case Ok(m2) => ((m1) match {
                 case MapV(_, _, xs, d1) => ((m2) match {
-                    case MapV(kt, vt, ys, d2) => map_without(v_P, ys, set_elems(ks)) match {
-                        case Ok(rest) => map_take(v_P, rest, set_elems(ks), xs, d1) match {
+                    case MapV(kt, vt, ys, d2) => map_without(v_P, fuel, ys, set_elems(ks)) match {
+                        case Ok(rest) => map_take(v_P, fuel, rest, set_elems(ks), xs, d1) match {
                           case Ok(zs) => Ok(MapV(kt, vt, zs, d2))
                           case Stuck() => Stuck()
                           case OutOfFuel() => OutOfFuel()
@@ -1434,38 +1447,58 @@ object Semantics {
           case Stuck() => Stuck()
           case OutOfFuel() => OutOfFuel()
         }
+      case PropAnd(exprs) =>
+        Ok(PropV(e, env))
+      case PropOr(exprs) =>
+        Ok(PropV(e, env))
+      case PropImplies(lhs, rhs) =>
+        Ok(PropV(e, env))
+      case PropNot(expr) =>
+        Ok(PropV(e, env))
+      case PropEquals(lhs, rhs) =>
+        Ok(PropV(e, env))
+      case PropIf(cond, thenn, elze) =>
+        Ok(PropV(e, env))
+      case PropAssume(pred, body) =>
+        eval(v_P, fuel, env, body)
+      case ExtEquals(lhs, rhs) =>
+        Ok(PropV(e, env))
       case NoTree() =>
         Stuck()
-      case Choose(res, tps, tpe, pred) =>
-        (if ((fuel <= BigInt(0))) {
-          OutOfFuel()
-        } else {
-          ((v_P) match {
-            case Program(_, _, _, is, _) => lookup_interpretation(is, res, resolve_all(env_types(env), tps)) match {
-                case Ok(i) => ((i) match {
-                  case Interpretation(_, _, params, body) => lookup_vars(env_vars(env), params) match {
-                      case Ok(bs) => eval(v_P, (fuel - BigInt(1)), Env(Nil(), bs), body) match {
-                        case Ok(v) => eval_bool(v_P, fuel, env_bind(env, res, v), pred) match {
-                          case Ok(b) => (if ((b && has_type(v_P, env, v, tpe))) {
-                            Ok(v)
-                          } else {
-                            Stuck()
-                          })
+      case Choose(res, tps, args, tpe, pred) =>
+        eval_list(v_P, fuel, env, args) match {
+          case Ok(vs) => (if ((fuel <= BigInt(0))) {
+            OutOfFuel()
+          } else {
+            ((v_P) match {
+              case Program(_, _, _, is, _, _) => lookup_interpretation(is, res, resolve_all(env_types(env), tps)) match {
+                  case Ok(i) => ((i) match {
+                    case Interpretation(_, _, params, body) => bind_all(params, vs) match {
+                        case Ok(bs) => eval(v_P, (fuel - BigInt(1)), Env(Nil(), bs), body) match {
+                          case Ok(v) => eval_bool(v_P, fuel, env_bind(env, res, v), pred) match {
+                            case Ok(b) => (if (b) {
+                              Ok(v)
+                            } else {
+                              Stuck()
+                            })
+                            case Stuck() => Stuck()
+                            case OutOfFuel() => OutOfFuel()
+                          }
                           case Stuck() => Stuck()
                           case OutOfFuel() => OutOfFuel()
                         }
                         case Stuck() => Stuck()
                         case OutOfFuel() => OutOfFuel()
                       }
-                      case Stuck() => Stuck()
-                      case OutOfFuel() => OutOfFuel()
-                    }
-                })
-                case Stuck() => Stuck()
-                case OutOfFuel() => OutOfFuel()
-              }
+                  })
+                  case Stuck() => Stuck()
+                  case OutOfFuel() => OutOfFuel()
+                }
+            })
           })
-        })
+          case Stuck() => Stuck()
+          case OutOfFuel() => OutOfFuel()
+        }
       case Require(pred, body) =>
         eval_bool(v_P, fuel, env, pred) match {
           case Ok(b) => (if (b) {
@@ -1512,7 +1545,7 @@ object Semantics {
         eval(v_P, fuel, env, out) match {
           case Ok(o) => eval(v_P, fuel, env, in) match {
             case Ok(v) => eval_cases(v_P, fuel, env, v, cases, Ok(o)) match {
-              case Ok(r) => value_eq(v_P, o, r) match {
+              case Ok(r) => value_eq(v_P, fuel, o, r) match {
                 case Ok(same) => Ok(BoolV(same))
                 case Stuck() => Stuck()
                 case OutOfFuel() => OutOfFuel()
@@ -1710,7 +1743,7 @@ object Semantics {
 
     def construct(v_P: Program, fuel: BigInt, env: Env, c: Id, tps: List[Type], vs: List[Value]): Result[Value] =
       ((v_P) match {
-        case Program(_, cs, ss, _, _) => lookup_ctor(cs, c) match {
+        case Program(_, cs, ss, _, _, _) => lookup_ctor(cs, c) match {
             case Ok(k) => ((k) match {
               case Constructor(_, s, _) => lookup_sort(ss, s) match {
                   case Ok(srt) => ((srt) match {
@@ -1718,6 +1751,7 @@ object Semantics {
                     case Sort(_, _, Some(inv), _) => call(v_P, fuel, inv, tps, env_types(env), Cons(ADTV(c, erase_all(resolve_all(env_types(env), tps)), vs), Nil())) match {
                         case Ok(holds) => ((holds) match {
                           case BoolV(true) => Ok(ADTV(c, erase_all(resolve_all(env_types(env), tps)), vs))
+                          case PropV(_, _) => Ok(ADTV(c, erase_all(resolve_all(env_types(env), tps)), vs))
                           case _ => Stuck()
                         })
                         case Stuck() => Stuck()
@@ -1733,70 +1767,92 @@ object Semantics {
           }
       })
 
-    def value_eq(v_P: Program, a: Value, b: Value): Result[Boolean] = a match {
+    def value_eq(v_P: Program, fuel: BigInt, a: Value, b: Value): Result[Boolean] = a match {
       case IntV(_) =>
-        Ok((a == b))
+        ((b) match {
+          case IntV(_) => Ok((a == b))
+          case _ => Stuck()
+        })
       case BoolV(_) =>
-        Ok((a == b))
+        ((b) match {
+          case BoolV(_) => Ok((a == b))
+          case _ => Stuck()
+        })
       case UnitV() =>
-        Ok((a == b))
+        ((b) match {
+          case UnitV() => Ok((a == b))
+          case _ => Stuck()
+        })
       case CharV(_) =>
-        Ok((a == b))
+        ((b) match {
+          case CharV(_) => Ok((a == b))
+          case _ => Stuck()
+        })
       case RealV(_, _) =>
-        Ok((a == b))
+        ((b) match {
+          case RealV(_, _) => Ok((a == b))
+          case _ => Stuck()
+        })
       case StringV(_) =>
-        Ok((a == b))
+        ((b) match {
+          case StringV(_) => Ok((a == b))
+          case _ => Stuck()
+        })
       case BVV(_, _, _) =>
-        Ok((a == b))
+        ((b) match {
+          case BVV(_, _, _) => Ok((a == b))
+          case _ => Stuck()
+        })
       case FPV(_, _, _) =>
-        Ok((a == b))
+        ((b) match {
+          case FPV(_, _, _) => Ok((a == b))
+          case _ => Stuck()
+        })
       case RoundingModeV(_) =>
-        Ok((a == b))
+        ((b) match {
+          case RoundingModeV(_) => Ok((a == b))
+          case _ => Stuck()
+        })
       case TupleV(xs) =>
         ((b) match {
-          case TupleV(ys) => values_eq(v_P, xs, ys)
-          case _ => Ok(false)
+          case TupleV(ys) => values_eq(v_P, fuel, xs, ys)
+          case _ => Stuck()
         })
       case ClosureV(_, _, _) =>
-        ((v_P) match {
-          case Program(_, _, _, _, eq) => ((eq) match {
-              case NoFunctionEquality() => Stuck()
-              case ExtensionalEquality() => closures_equal(v_P, a, b)
-            })
-        })
+        Stuck()
       case SetV(_, xs) =>
         ((b) match {
-          case SetV(_, ys) => subset(v_P, xs, ys) match {
+          case SetV(_, ys) => subset(v_P, fuel, xs, ys) match {
               case Ok(sub) => (if (sub) {
-                subset(v_P, ys, xs)
+                subset(v_P, fuel, ys, xs)
               } else {
                 Ok(false)
               })
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
             }
-          case _ => Ok(false)
+          case _ => Stuck()
         })
       case BagV(_, xs) =>
         ((b) match {
-          case BagV(_, ys) => sub_bag(v_P, xs, ys) match {
+          case BagV(_, ys) => sub_bag(v_P, fuel, xs, ys) match {
               case Ok(sub) => (if (sub) {
-                sub_bag(v_P, ys, xs)
+                sub_bag(v_P, fuel, ys, xs)
               } else {
                 Ok(false)
               })
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
             }
-          case _ => Ok(false)
+          case _ => Stuck()
         })
       case MapV(_, _, xs, d) =>
         ((b) match {
-          case MapV(_, _, ys, e) => value_eq(v_P, d, e) match {
+          case MapV(_, _, ys, e) => value_eq(v_P, fuel, d, e) match {
               case Ok(same) => (if (same) {
-                same_entries(v_P, xs, xs, d, ys, e) match {
+                same_entries(v_P, fuel, xs, xs, d, ys, e) match {
                   case Ok(l) => (if (l) {
-                    same_entries(v_P, ys, xs, d, ys, e)
+                    same_entries(v_P, fuel, ys, xs, d, ys, e)
                   } else {
                     Ok(false)
                   })
@@ -1809,30 +1865,39 @@ object Semantics {
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
             }
-          case _ => Ok(false)
+          case _ => Stuck()
         })
       case ADTV(c, tps, xs) =>
         ((b) match {
           case ADTV(d, _, ys) => ((sort_equality(v_P, c)) match {
-              case Some(f) => adt_equal(v_P, f, tps, a, b)
+              case Some(f) => call(v_P, fuel, f, tps, Nil(), Cons(a, Cons(b, Nil()))) match {
+                  case Ok(r) => ((r) match {
+                    case BoolV(same) => Ok(same)
+                    case _ => Stuck()
+                  })
+                  case Stuck() => Stuck()
+                  case OutOfFuel() => OutOfFuel()
+                }
               case None() => (if ((c == d)) {
-                  values_eq(v_P, xs, ys)
+                  values_eq(v_P, fuel, xs, ys)
                 } else {
                   Ok(false)
                 })
             })
-          case _ => Ok(false)
+          case _ => Stuck()
         })
+      case PropV(_, _) =>
+        Stuck()
       case ArrayV(xs) =>
         ((b) match {
-          case ArrayV(ys) => values_eq(v_P, xs, ys)
-          case _ => Ok(false)
+          case ArrayV(ys) => values_eq(v_P, fuel, xs, ys)
+          case _ => Stuck()
         })
     }
 
     def sort_equality(v_P: Program, c: Id): Option[Id] =
       ((v_P) match {
-        case Program(_, cs, ss, _, _) => ((lookup_ctor(cs, c)) match {
+        case Program(_, cs, ss, _, _, _) => ((lookup_ctor(cs, c)) match {
             case Ok(Constructor(_, s, _)) => ((lookup_sort(ss, s)) match {
                 case Ok(Sort(_, _, _, eq)) => eq
                 case _ => None()
@@ -1841,10 +1906,7 @@ object Semantics {
           })
       })
 
-    /** `adt-equal` in the semantics, which quantifies over values: an oracle gives it. */
-    def adt_equal(v_P: Program, f: Id, tps: List[Type], a: Value, b: Value): Result[Boolean]
-
-    def values_eq(v_P: Program, xs: List[Value], ys: List[Value]): Result[Boolean] =
+    def values_eq(v_P: Program, fuel: BigInt, xs: List[Value], ys: List[Value]): Result[Boolean] =
       ((xs) match {
         case Nil() => ((ys) match {
             case Nil() => Ok(true)
@@ -1852,9 +1914,9 @@ object Semantics {
           })
         case Cons(x, xr) => ((ys) match {
             case Nil() => Ok(false)
-            case Cons(y, yr) => value_eq(v_P, x, y) match {
+            case Cons(y, yr) => value_eq(v_P, fuel, x, y) match {
                 case Ok(same) => (if (same) {
-                  values_eq(v_P, xr, yr)
+                  values_eq(v_P, fuel, xr, yr)
                 } else {
                   Ok(false)
                 })
@@ -2994,22 +3056,22 @@ object Semantics {
         case OutOfFuel() => OutOfFuel()
       }
 
-    def set_contains(v_P: Program, xs: List[Value], v: Value): Result[Boolean] =
+    def set_contains(v_P: Program, fuel: BigInt, xs: List[Value], v: Value): Result[Boolean] =
       ((xs) match {
         case Nil() => Ok(false)
-        case Cons(x, rest) => value_eq(v_P, x, v) match {
+        case Cons(x, rest) => value_eq(v_P, fuel, x, v) match {
             case Ok(same) => (if (same) {
               Ok(true)
             } else {
-              set_contains(v_P, rest, v)
+              set_contains(v_P, fuel, rest, v)
             })
             case Stuck() => Stuck()
             case OutOfFuel() => OutOfFuel()
           }
       })
 
-    def set_insert(v_P: Program, xs: List[Value], v: Value): Result[List[Value]] =
-      set_contains(v_P, xs, v) match {
+    def set_insert(v_P: Program, fuel: BigInt, xs: List[Value], v: Value): Result[List[Value]] =
+      set_contains(v_P, fuel, xs, v) match {
         case Ok(in) => (if (in) {
           Ok(xs)
         } else {
@@ -3019,22 +3081,22 @@ object Semantics {
         case OutOfFuel() => OutOfFuel()
       }
 
-    def set_insert_all(v_P: Program, xs: List[Value], vs: List[Value]): Result[List[Value]] =
+    def set_insert_all(v_P: Program, fuel: BigInt, xs: List[Value], vs: List[Value]): Result[List[Value]] =
       ((vs) match {
         case Nil() => Ok(xs)
-        case Cons(v, rest) => set_insert(v_P, xs, v) match {
-            case Ok(ys) => set_insert_all(v_P, ys, rest)
+        case Cons(v, rest) => set_insert(v_P, fuel, xs, v) match {
+            case Ok(ys) => set_insert_all(v_P, fuel, ys, rest)
             case Stuck() => Stuck()
             case OutOfFuel() => OutOfFuel()
           }
       })
 
-    def subset(v_P: Program, xs: List[Value], ys: List[Value]): Result[Boolean] =
+    def subset(v_P: Program, fuel: BigInt, xs: List[Value], ys: List[Value]): Result[Boolean] =
       ((xs) match {
         case Nil() => Ok(true)
-        case Cons(x, rest) => set_contains(v_P, ys, x) match {
+        case Cons(x, rest) => set_contains(v_P, fuel, ys, x) match {
             case Ok(in) => (if (in) {
-              subset(v_P, rest, ys)
+              subset(v_P, fuel, rest, ys)
             } else {
               Ok(false)
             })
@@ -3043,11 +3105,11 @@ object Semantics {
           }
       })
 
-    def set_filter(v_P: Program, xs: List[Value], ys: List[Value], keep: Boolean): Result[List[Value]] =
+    def set_filter(v_P: Program, fuel: BigInt, xs: List[Value], ys: List[Value], keep: Boolean): Result[List[Value]] =
       ((xs) match {
         case Nil() => Ok(Nil())
-        case Cons(x, rest) => set_contains(v_P, ys, x) match {
-            case Ok(in) => set_filter(v_P, rest, ys, keep) match {
+        case Cons(x, rest) => set_contains(v_P, fuel, ys, x) match {
+            case Ok(in) => set_filter(v_P, fuel, rest, ys, keep) match {
               case Ok(zs) => (if ((in == keep)) {
                 Ok(Cons(x, zs))
               } else {
@@ -3083,28 +3145,28 @@ object Semantics {
         case _ => v
       })
 
-    def bag_get(v_P: Program, xs: List[BagEntry], v: Value): Result[BigInt] =
+    def bag_get(v_P: Program, fuel: BigInt, xs: List[BagEntry], v: Value): Result[BigInt] =
       ((xs) match {
         case Nil() => Ok(BigInt(0))
-        case Cons(BagEntry(x, n), rest) => value_eq(v_P, x, v) match {
+        case Cons(BagEntry(x, n), rest) => value_eq(v_P, fuel, x, v) match {
             case Ok(same) => (if (same) {
               Ok(n)
             } else {
-              bag_get(v_P, rest, v)
+              bag_get(v_P, fuel, rest, v)
             })
             case Stuck() => Stuck()
             case OutOfFuel() => OutOfFuel()
           }
       })
 
-    def bag_remove(v_P: Program, xs: List[BagEntry], v: Value): Result[List[BagEntry]] =
+    def bag_remove(v_P: Program, fuel: BigInt, xs: List[BagEntry], v: Value): Result[List[BagEntry]] =
       ((xs) match {
         case Nil() => Ok(Nil())
-        case Cons(BagEntry(x, n), rest) => value_eq(v_P, x, v) match {
+        case Cons(BagEntry(x, n), rest) => value_eq(v_P, fuel, x, v) match {
             case Ok(same) => (if (same) {
               Ok(rest)
             } else {
-              bag_remove(v_P, rest, v) match {
+              bag_remove(v_P, fuel, rest, v) match {
                 case Ok(ys) => Ok(Cons(BagEntry(x, n), ys))
                 case Stuck() => Stuck()
                 case OutOfFuel() => OutOfFuel()
@@ -3115,8 +3177,8 @@ object Semantics {
           }
       })
 
-    def bag_set(v_P: Program, xs: List[BagEntry], v: Value, n: BigInt): Result[List[BagEntry]] =
-      bag_remove(v_P, xs, v) match {
+    def bag_set(v_P: Program, fuel: BigInt, xs: List[BagEntry], v: Value, n: BigInt): Result[List[BagEntry]] =
+      bag_remove(v_P, fuel, xs, v) match {
         case Ok(ys) => (if ((BigInt(0) < n)) {
           Ok(Cons(BagEntry(v, n), ys))
         } else {
@@ -3140,12 +3202,12 @@ object Semantics {
         case DifferenceOp() => (a - b)
       })
 
-    def bag_merge(v_P: Program, op: BagOp, acc: List[BagEntry], xs: List[BagEntry], ys: List[BagEntry]): Result[List[BagEntry]] =
+    def bag_merge(v_P: Program, fuel: BigInt, op: BagOp, acc: List[BagEntry], xs: List[BagEntry], ys: List[BagEntry]): Result[List[BagEntry]] =
       ((xs) match {
         case Nil() => Ok(acc)
-        case Cons(BagEntry(x, n), rest) => bag_get(v_P, ys, x) match {
-            case Ok(m) => bag_set(v_P, acc, x, bag_combine(op, n, m)) match {
-              case Ok(acc2) => bag_merge(v_P, op, acc2, rest, ys)
+        case Cons(BagEntry(x, n), rest) => bag_get(v_P, fuel, ys, x) match {
+            case Ok(m) => bag_set(v_P, fuel, acc, x, bag_combine(op, n, m)) match {
+              case Ok(acc2) => bag_merge(v_P, fuel, op, acc2, rest, ys)
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
             }
@@ -3154,12 +3216,12 @@ object Semantics {
           }
       })
 
-    def bag_add_all(v_P: Program, acc: List[BagEntry], xs: List[BagEntry]): Result[List[BagEntry]] =
+    def bag_add_all(v_P: Program, fuel: BigInt, acc: List[BagEntry], xs: List[BagEntry]): Result[List[BagEntry]] =
       ((xs) match {
         case Nil() => Ok(acc)
-        case Cons(BagEntry(x, n), rest) => bag_get(v_P, acc, x) match {
-            case Ok(m) => bag_set(v_P, acc, x, (m + n)) match {
-              case Ok(acc2) => bag_add_all(v_P, acc2, rest)
+        case Cons(BagEntry(x, n), rest) => bag_get(v_P, fuel, acc, x) match {
+            case Ok(m) => bag_set(v_P, fuel, acc, x, (m + n)) match {
+              case Ok(acc2) => bag_add_all(v_P, fuel, acc2, rest)
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
             }
@@ -3168,12 +3230,12 @@ object Semantics {
           }
       })
 
-    def sub_bag(v_P: Program, xs: List[BagEntry], ys: List[BagEntry]): Result[Boolean] =
+    def sub_bag(v_P: Program, fuel: BigInt, xs: List[BagEntry], ys: List[BagEntry]): Result[Boolean] =
       ((xs) match {
         case Nil() => Ok(true)
-        case Cons(BagEntry(x, n), rest) => bag_get(v_P, ys, x) match {
+        case Cons(BagEntry(x, n), rest) => bag_get(v_P, fuel, ys, x) match {
             case Ok(m) => (if ((n == m)) {
-              sub_bag(v_P, rest, ys)
+              sub_bag(v_P, fuel, rest, ys)
             } else {
               Ok(false)
             })
@@ -3209,7 +3271,7 @@ object Semantics {
         case Nil() => Ok(acc)
         case Cons(ExprPair(k, c), rest) => eval(v_P, fuel, env, k) match {
             case Ok(v) => eval_int(v_P, fuel, env, c) match {
-              case Ok(n) => bag_set(v_P, acc, v, n) match {
+              case Ok(n) => bag_set(v_P, fuel, acc, v, n) match {
                 case Ok(acc2) => eval_bag_entries(v_P, fuel, env, acc2, rest)
                 case Stuck() => Stuck()
                 case OutOfFuel() => OutOfFuel()
@@ -3222,28 +3284,28 @@ object Semantics {
           }
       })
 
-    def map_get(v_P: Program, xs: List[MapEntry], k: Value, d: Value): Result[Value] =
+    def map_get(v_P: Program, fuel: BigInt, xs: List[MapEntry], k: Value, d: Value): Result[Value] =
       ((xs) match {
         case Nil() => Ok(d)
-        case Cons(MapEntry(x, v), rest) => value_eq(v_P, x, k) match {
+        case Cons(MapEntry(x, v), rest) => value_eq(v_P, fuel, x, k) match {
             case Ok(same) => (if (same) {
               Ok(v)
             } else {
-              map_get(v_P, rest, k, d)
+              map_get(v_P, fuel, rest, k, d)
             })
             case Stuck() => Stuck()
             case OutOfFuel() => OutOfFuel()
           }
       })
 
-    def map_remove(v_P: Program, xs: List[MapEntry], k: Value): Result[List[MapEntry]] =
+    def map_remove(v_P: Program, fuel: BigInt, xs: List[MapEntry], k: Value): Result[List[MapEntry]] =
       ((xs) match {
         case Nil() => Ok(Nil())
-        case Cons(MapEntry(x, v), rest) => value_eq(v_P, x, k) match {
+        case Cons(MapEntry(x, v), rest) => value_eq(v_P, fuel, x, k) match {
             case Ok(same) => (if (same) {
               Ok(rest)
             } else {
-              map_remove(v_P, rest, k) match {
+              map_remove(v_P, fuel, rest, k) match {
                 case Ok(ys) => Ok(Cons(MapEntry(x, v), ys))
                 case Stuck() => Stuck()
                 case OutOfFuel() => OutOfFuel()
@@ -3254,21 +3316,21 @@ object Semantics {
           }
       })
 
-    def map_put(v_P: Program, xs: List[MapEntry], k: Value, v: Value): Result[List[MapEntry]] =
-      map_remove(v_P, xs, k) match {
+    def map_put(v_P: Program, fuel: BigInt, xs: List[MapEntry], k: Value, v: Value): Result[List[MapEntry]] =
+      map_remove(v_P, fuel, xs, k) match {
         case Ok(ys) => Ok(Cons(MapEntry(k, v), ys))
         case Stuck() => Stuck()
         case OutOfFuel() => OutOfFuel()
       }
 
-    def same_entries(v_P: Program, ks: List[MapEntry], xs: List[MapEntry], d: Value, ys: List[MapEntry], e: Value): Result[Boolean] =
+    def same_entries(v_P: Program, fuel: BigInt, ks: List[MapEntry], xs: List[MapEntry], d: Value, ys: List[MapEntry], e: Value): Result[Boolean] =
       ((ks) match {
         case Nil() => Ok(true)
-        case Cons(MapEntry(k, _), rest) => map_get(v_P, xs, k, d) match {
-            case Ok(a) => map_get(v_P, ys, k, e) match {
-              case Ok(b) => value_eq(v_P, a, b) match {
+        case Cons(MapEntry(k, _), rest) => map_get(v_P, fuel, xs, k, d) match {
+            case Ok(a) => map_get(v_P, fuel, ys, k, e) match {
+              case Ok(b) => value_eq(v_P, fuel, a, b) match {
                 case Ok(same) => (if (same) {
-                  same_entries(v_P, rest, xs, d, ys, e)
+                  same_entries(v_P, fuel, rest, xs, d, ys, e)
                 } else {
                   Ok(false)
                 })
@@ -3283,11 +3345,11 @@ object Semantics {
           }
       })
 
-    def map_without(v_P: Program, xs: List[MapEntry], ks: List[Value]): Result[List[MapEntry]] =
+    def map_without(v_P: Program, fuel: BigInt, xs: List[MapEntry], ks: List[Value]): Result[List[MapEntry]] =
       ((xs) match {
         case Nil() => Ok(Nil())
-        case Cons(MapEntry(k, v), rest) => set_contains(v_P, ks, k) match {
-            case Ok(in) => map_without(v_P, rest, ks) match {
+        case Cons(MapEntry(k, v), rest) => set_contains(v_P, fuel, ks, k) match {
+            case Ok(in) => map_without(v_P, fuel, rest, ks) match {
               case Ok(ys) => (if (in) {
                 Ok(ys)
               } else {
@@ -3301,12 +3363,12 @@ object Semantics {
           }
       })
 
-    def map_take(v_P: Program, acc: List[MapEntry], ks: List[Value], xs: List[MapEntry], d: Value): Result[List[MapEntry]] =
+    def map_take(v_P: Program, fuel: BigInt, acc: List[MapEntry], ks: List[Value], xs: List[MapEntry], d: Value): Result[List[MapEntry]] =
       ((ks) match {
         case Nil() => Ok(acc)
-        case Cons(k, rest) => map_get(v_P, xs, k, d) match {
-            case Ok(v) => map_put(v_P, acc, k, v) match {
-              case Ok(acc2) => map_take(v_P, acc2, rest, xs, d)
+        case Cons(k, rest) => map_get(v_P, fuel, xs, k, d) match {
+            case Ok(v) => map_put(v_P, fuel, acc, k, v) match {
+              case Ok(acc2) => map_take(v_P, fuel, acc2, rest, xs, d)
               case Stuck() => Stuck()
               case OutOfFuel() => OutOfFuel()
             }
@@ -3320,7 +3382,7 @@ object Semantics {
         case Nil() => Ok(acc)
         case Cons(ExprPair(k, v), rest) => eval(v_P, fuel, env, k) match {
             case Ok(kv) => eval(v_P, fuel, env, v) match {
-              case Ok(vv) => map_put(v_P, acc, kv, vv) match {
+              case Ok(vv) => map_put(v_P, fuel, acc, kv, vv) match {
                 case Ok(acc2) => eval_map_entries(v_P, fuel, env, acc2, rest)
                 case Stuck() => Stuck()
                 case OutOfFuel() => OutOfFuel()
@@ -3333,23 +3395,53 @@ object Semantics {
           }
       })
 
-    def resolve(tenv: List[TypeBinding], t: Type): Type =
-      ((t) match {
-        case TypeParameter(x) => ((lookup_type(tenv, x)) match {
-            case Some(TypeBinding(_, u, uenv)) => resolve(uenv, u)
-            case None() => t
-          })
-        case TupleType(ts) => TupleType(resolve_all(tenv, ts))
-        case SetType(u) => SetType(resolve(tenv, u))
-        case BagType(u) => BagType(resolve(tenv, u))
-        case MapType(u, w) => MapType(resolve(tenv, u), resolve(tenv, w))
-        case FunctionType(ts, u) => FunctionType(resolve_all(tenv, ts), resolve(tenv, u))
-        case ADTType(s, ts) => ADTType(s, resolve_all(tenv, ts))
-        case RefinementType(x, u, prop) => RefinementType(x, resolve(tenv, u), prop)
-        case PiType(ps, u) => PiType(resolve_params(tenv, ps), resolve(tenv, u))
-        case SigmaType(ps, u) => SigmaType(resolve_params(tenv, ps), resolve(tenv, u))
-        case _ => t
-      })
+    def resolve(tenv: List[TypeBinding], t: Type): Type = t match {
+      case IntegerType() =>
+        t
+      case BooleanType() =>
+        t
+      case UnitType() =>
+        t
+      case CharType() =>
+        t
+      case RealType() =>
+        t
+      case StringType() =>
+        t
+      case BVType(_, _) =>
+        t
+      case FPType(_, _) =>
+        t
+      case RoundingModeType() =>
+        t
+      case TypeParameter(x) =>
+        ((lookup_type(tenv, x)) match {
+          case Some(TypeBinding(_, u, uenv)) => resolve(uenv, u)
+          case None() => t
+        })
+      case TupleType(ts) =>
+        TupleType(resolve_all(tenv, ts))
+      case SetType(u) =>
+        SetType(resolve(tenv, u))
+      case BagType(u) =>
+        BagType(resolve(tenv, u))
+      case MapType(u, w) =>
+        MapType(resolve(tenv, u), resolve(tenv, w))
+      case FunctionType(ts, u) =>
+        FunctionType(resolve_all(tenv, ts), resolve(tenv, u))
+      case ADTType(s, ts) =>
+        ADTType(s, resolve_all(tenv, ts))
+      case RefinementType(x, u, prop) =>
+        RefinementType(x, resolve(tenv, u), prop)
+      case PropType() =>
+        t
+      case PiType(ps, u) =>
+        PiType(resolve_params(tenv, ps), resolve(tenv, u))
+      case SigmaType(ps, u) =>
+        SigmaType(resolve_params(tenv, ps), resolve(tenv, u))
+      case ArrayType(base) =>
+        ArrayType(resolve(tenv, base))
+    }
 
     def resolve_params(tenv: List[TypeBinding], ps: List[Param]): List[Param] =
       ((ps) match {
@@ -3363,19 +3455,50 @@ object Semantics {
         case Cons(t, rest) => Cons(resolve(tenv, t), resolve_all(tenv, rest))
       })
 
-    def erase(t: Type): Type =
-      ((t) match {
-        case TupleType(ts) => TupleType(erase_all(ts))
-        case SetType(u) => SetType(erase(u))
-        case BagType(u) => BagType(erase(u))
-        case MapType(u, w) => MapType(erase(u), erase(w))
-        case FunctionType(ts, u) => FunctionType(erase_all(ts), erase(u))
-        case ADTType(s, ts) => ADTType(s, erase_all(ts))
-        case RefinementType(_, u, _) => erase(u)
-        case PiType(ps, u) => FunctionType(erase_params(ps), erase(u))
-        case SigmaType(ps, u) => TupleType(append_types(erase_params(ps), Cons(erase(u), Nil())))
-        case _ => t
-      })
+    def erase(t: Type): Type = t match {
+      case IntegerType() =>
+        t
+      case BooleanType() =>
+        t
+      case UnitType() =>
+        t
+      case CharType() =>
+        t
+      case RealType() =>
+        t
+      case StringType() =>
+        t
+      case BVType(_, _) =>
+        t
+      case FPType(_, _) =>
+        t
+      case RoundingModeType() =>
+        t
+      case TypeParameter(_) =>
+        t
+      case TupleType(ts) =>
+        TupleType(erase_all(ts))
+      case SetType(u) =>
+        SetType(erase(u))
+      case BagType(u) =>
+        BagType(erase(u))
+      case MapType(u, w) =>
+        MapType(erase(u), erase(w))
+      case FunctionType(ts, u) =>
+        FunctionType(erase_all(ts), erase(u))
+      case ADTType(s, ts) =>
+        ADTType(s, erase_all(ts))
+      case RefinementType(_, u, _) =>
+        erase(u)
+      case PropType() =>
+        t
+      case PiType(ps, u) =>
+        FunctionType(erase_params(ps), erase(u))
+      case SigmaType(ps, u) =>
+        TupleType(append_types(erase_params(ps), Cons(erase(u), Nil())))
+      case ArrayType(base) =>
+        ArrayType(erase(base))
+    }
 
     def erase_all(ts: List[Type]): List[Type] =
       ((ts) match {
@@ -3407,124 +3530,49 @@ object Semantics {
           })
       })
 
-    def has_type(v_P: Program, env: Env, v: Value, t: Type): Boolean = t match {
-      case IntegerType() =>
-        ((v) match {
-          case IntV(_) => true
-          case _ => false
-        })
-      case BooleanType() =>
-        ((v) match {
-          case BoolV(_) => true
-          case _ => false
-        })
-      case UnitType() =>
-        ((v) match {
-          case UnitV() => true
-          case _ => false
-        })
-      case CharType() =>
-        ((v) match {
-          case CharV(c) => ((BigInt(0) <= c) && (c < BigInt(65536)))
-          case _ => false
-        })
-      case RealType() =>
-        ((v) match {
-          case RealV(n, d) => ((BigInt(0) < d) && (gcd(abs(n), d) == BigInt(1)))
-          case _ => false
-        })
-      case StringType() =>
-        ((v) match {
-          case StringV(cs) => valid_chars(cs)
-          case _ => false
-        })
-      case BVType(s, w) =>
-        ((v) match {
-          case BVV(s2, w2, x) => (((s == s2) && (w == w2)) && ((BigInt(0) <= x) && (x < pow2(w))))
-          case _ => false
-        })
-      case FPType(e, s) =>
-        ((v) match {
-          case FPV(e2, s2, x) => (((e == e2) && (s == s2)) && (((BigInt(0) <= x) && (x < pow2((e + s)))) && (x == fp_canonical(e, s, x))))
-          case _ => false
-        })
-      case RoundingModeType() =>
-        ((v) match {
-          case RoundingModeV(_) => true
-          case _ => false
-        })
-      case TypeParameter(x) =>
-        ((lookup_type(env_types(env), x)) match {
-          case Some(TypeBinding(_, u, uenv)) => has_type(v_P, Env(uenv, Nil()), v, u)
-          case None() => ((v) match {
-              case IntV(_) => true
-              case _ => false
-            })
-        })
-      case TupleType(ts) =>
-        ((v) match {
-          case TupleV(vs) => have_types(v_P, env, vs, ts)
-          case _ => false
-        })
-      case SetType(u) =>
-        ((v) match {
-          case SetV(_, xs) => (all_have_type(v_P, env, xs, u) && distinct_values(v_P, xs))
-          case _ => false
-        })
-      case BagType(u) =>
-        ((v) match {
-          case BagV(_, xs) => (bag_has_type(v_P, env, xs, u) && distinct_values(v_P, bag_elems(xs)))
-          case _ => false
-        })
-      case MapType(u, w) =>
-        ((v) match {
-          case MapV(_, _, xs, d) => (has_type(v_P, env, d, w) && (map_has_type(v_P, env, xs, u, w) && distinct_values(v_P, map_keys(xs))))
-          case _ => false
-        })
-      case FunctionType(from, to) =>
-        ((v) match {
-          case ClosureV(params, _, _) => ((erase_all(param_types(params)) == erase_all(from)) && function_has_type(v_P, env, v, from, to))
-          case _ => false
-        })
-      case ADTType(s, args) =>
-        ((v) match {
-          case ADTV(c, tps, vs) => ((v_P) match {
-              case Program(_, cs, ss, _, _) => ((lookup_ctor(cs, c)) match {
-                  case Ok(Constructor(_, s2, fields)) => ((lookup_sort(ss, s)) match {
-                      case Ok(Sort(_, tparams, inv, _)) => (((s == s2) && (tps == erase_all(resolve_all(env_types(env), args)))) && (params_have_types(v_P, Env(bind_types(tparams, args, env_types(env)), Nil()), vs, fields) && ((inv) match {
-                          case None() => true
-                          case Some(f) => invariant_holds(v_P, f, args, env_types(env), v)
-                        })))
-                      case _ => false
-                    })
-                  case _ => false
-                })
-            })
-          case _ => false
-        })
-      case RefinementType(x, u, prop) =>
-        (has_type(v_P, env, v, u) && holds(v_P, env_bind(env, x, v), prop))
-      case PropType() =>
-        ((v) match {
-          case BoolV(_) => true
-          case _ => false
-        })
-      case PiType(ps, to) =>
-        ((v) match {
-          case ClosureV(params, _, _) => ((erase_all(param_types(params)) == erase_params(ps)) && pi_has_type(v_P, env, v, ps, to))
-          case _ => false
-        })
-      case SigmaType(ps, to) =>
-        ((v) match {
-          case TupleV(vs) => sigma_has_type(v_P, env, vs, ps, to)
-          case _ => false
-        })
-      case ArrayType(base) =>
-        ((v) match {
-          case ArrayV(vs) => (all_have_type(v_P, env, vs, base) && (values_length(vs) < pow2(BigInt(31))))
-          case _ => false
-        })
-    }
+    def prim_has_type(v: Value, t: Type): Boolean =
+      ((t) match {
+        case IntegerType() => ((v) match {
+            case IntV(_) => true
+            case _ => false
+          })
+        case BooleanType() => ((v) match {
+            case BoolV(_) => true
+            case _ => false
+          })
+        case UnitType() => ((v) match {
+            case UnitV() => true
+            case _ => false
+          })
+        case CharType() => ((v) match {
+            case CharV(c) => ((BigInt(0) <= c) && (c < BigInt(65536)))
+            case _ => false
+          })
+        case RealType() => ((v) match {
+            case RealV(n, d) => ((BigInt(0) < d) && (gcd(abs(n), d) == BigInt(1)))
+            case _ => false
+          })
+        case StringType() => ((v) match {
+            case StringV(cs) => valid_chars(cs)
+            case _ => false
+          })
+        case BVType(s, w) => ((v) match {
+            case BVV(s2, w2, x) => (((s == s2) && (w == w2)) && ((BigInt(0) <= x) && (x < pow2(w))))
+            case _ => false
+          })
+        case FPType(e, s) => ((v) match {
+            case FPV(e2, s2, x) => (((e == e2) && (s == s2)) && (((BigInt(0) <= x) && (x < pow2((e + s)))) && (x == fp_canonical(e, s, x))))
+            case _ => false
+          })
+        case RoundingModeType() => ((v) match {
+            case RoundingModeV(_) => true
+            case _ => false
+          })
+        case _ => false
+      })
+
+    /** `has-type` in the semantics, which quantifies over values: an oracle gives it. */
+    def has_type(v_P: Program, env: Env, v: Value, t: Type): Boolean
 
     /** `holds` in the semantics, which quantifies over values: an oracle gives it. */
     def holds(v_P: Program, env: Env, prop: Expr): Boolean
@@ -3537,6 +3585,12 @@ object Semantics {
 
     /** `pi-has-type` in the semantics, which quantifies over values: an oracle gives it. */
     def pi_has_type(v_P: Program, env: Env, f: Value, ps: List[Param], to: Type): Boolean
+
+    /** `function-terminates` in the semantics, which quantifies over values: an oracle gives it. */
+    def function_terminates(v_P: Program, env: Env, f: Value, from: List[Type]): Boolean
+
+    /** `pi-terminates` in the semantics, which quantifies over values: an oracle gives it. */
+    def pi_terminates(v_P: Program, env: Env, f: Value, ps: List[Param]): Boolean
 
     def sigma_has_type(v_P: Program, env: Env, vs: List[Value], ps: List[Param], to: Type): Boolean =
       ((ps) match {
@@ -3604,10 +3658,18 @@ object Semantics {
         case Cons(c, rest) => (((BigInt(0) <= c) && (c <= BigInt(196607))) && valid_chars(rest))
       })
 
-    def distinct_values(v_P: Program, xs: List[Value]): Boolean =
+    def distinct_values(v_P: Program, fuel: BigInt, xs: List[Value]): Result[Boolean] =
       ((xs) match {
-        case Nil() => true
-        case Cons(x, rest) => ((set_contains(v_P, rest, x) == Ok(false)) && distinct_values(v_P, rest))
+        case Nil() => Ok(true)
+        case Cons(x, rest) => set_contains(v_P, fuel, rest, x) match {
+            case Ok(in) => (if (in) {
+              Ok(false)
+            } else {
+              distinct_values(v_P, fuel, rest)
+            })
+            case Stuck() => Stuck()
+            case OutOfFuel() => OutOfFuel()
+          }
       })
 
     def bag_elems(xs: List[BagEntry]): List[Value] =
@@ -3622,20 +3684,103 @@ object Semantics {
         case Cons(MapEntry(k, _), rest) => Cons(k, map_keys(rest))
       })
 
-    def instance(v_P: Program, fuel: BigInt, env: Env, params: List[Param], vs: List[Value], body: Expr): Result[Value] =
-      ((env) match {
-        case Env(tys, vars) => bind_all(param_ids(params), vs) match {
-            case Ok(bs) => eval(v_P, fuel, Env(tys, append_env(bs, vars)), body)
-            case Stuck() => Stuck()
-            case OutOfFuel() => OutOfFuel()
-          }
+    /** `has-shape` in the semantics, which quantifies over values: an oracle gives it. */
+    def has_shape(v_P: Program, env: Env, v: Value, t: Type): Boolean
+
+    /** `function-has-shape` in the semantics, which quantifies over values: an oracle gives it. */
+    def function_has_shape(v_P: Program, env: Env, f: Value, from: List[Type], to: Type): Boolean
+
+    def have_shapes(v_P: Program, env: Env, vs: List[Value], ts: List[Type]): Boolean =
+      ((vs) match {
+        case Nil() => ((ts) match {
+            case Nil() => true
+            case _ => false
+          })
+        case Cons(v, rest) => ((ts) match {
+            case Nil() => false
+            case Cons(t, more) => (has_shape(v_P, env, v, t) && have_shapes(v_P, env, rest, more))
+          })
       })
 
-    /** `forall-result` in the semantics, which quantifies over values: an oracle gives it. */
-    def forall_result(v_P: Program, fuel: BigInt, env: Env, params: List[Param], body: Expr): Result[Value]
+    def all_have_shape(v_P: Program, env: Env, vs: List[Value], t: Type): Boolean =
+      ((vs) match {
+        case Nil() => true
+        case Cons(v, rest) => (has_shape(v_P, env, v, t) && all_have_shape(v_P, env, rest, t))
+      })
 
-    /** `closures-equal` in the semantics, which quantifies over values: an oracle gives it. */
-    def closures_equal(v_P: Program, f: Value, g: Value): Result[Boolean]
+    def bag_has_shape(v_P: Program, env: Env, xs: List[BagEntry], t: Type): Boolean =
+      ((xs) match {
+        case Nil() => true
+        case Cons(BagEntry(x, n), rest) => (((BigInt(0) < n) && has_shape(v_P, env, x, t)) && bag_has_shape(v_P, env, rest, t))
+      })
+
+    def map_has_shape(v_P: Program, env: Env, xs: List[MapEntry], t: Type, u: Type): Boolean =
+      ((xs) match {
+        case Nil() => true
+        case Cons(MapEntry(k, v), rest) => ((has_shape(v_P, env, k, t) && has_shape(v_P, env, v, u)) && map_has_shape(v_P, env, rest, t, u))
+      })
+
+    def value_holds(v_P: Program, v: Value): Boolean =
+      ((v) match {
+        case BoolV(b) => b
+        case PropV(t, env) => prop_holds(v_P, env, t)
+        case _ => false
+      })
+
+    def value_fails(v_P: Program, v: Value): Boolean =
+      ((v) match {
+        case BoolV(b) => !(b)
+        case PropV(t, env) => prop_fails(v_P, env, t)
+        case _ => false
+      })
+
+    /** `prop-holds` in the semantics, which quantifies over values: an oracle gives it. */
+    def prop_holds(v_P: Program, env: Env, t: Expr): Boolean
+
+    /** `prop-fails` in the semantics, which quantifies over values: an oracle gives it. */
+    def prop_fails(v_P: Program, env: Env, t: Expr): Boolean
+
+    /** `fails` in the semantics, which quantifies over values: an oracle gives it. */
+    def fails(v_P: Program, env: Env, prop: Expr): Boolean
+
+    def all_hold(v_P: Program, env: Env, es: List[Expr]): Boolean =
+      ((es) match {
+        case Nil() => true
+        case Cons(e, rest) => (holds(v_P, env, e) && all_hold(v_P, env, rest))
+      })
+
+    def some_holds(v_P: Program, env: Env, es: List[Expr]): Boolean =
+      ((es) match {
+        case Nil() => false
+        case Cons(e, rest) => (holds(v_P, env, e) || (fails(v_P, env, e) && some_holds(v_P, env, rest)))
+      })
+
+    def some_fails(v_P: Program, env: Env, es: List[Expr]): Boolean =
+      ((es) match {
+        case Nil() => false
+        case Cons(e, rest) => (fails(v_P, env, e) || (holds(v_P, env, e) && some_fails(v_P, env, rest)))
+      })
+
+    def all_fail(v_P: Program, env: Env, es: List[Expr]): Boolean =
+      ((es) match {
+        case Nil() => true
+        case Cons(e, rest) => (fails(v_P, env, e) && all_fail(v_P, env, rest))
+      })
+
+    /** `ext-equal` in the semantics, which quantifies over values: an oracle gives it. */
+    def ext_equal(v_P: Program, a: Value, b: Value): Boolean
+
+    def all_ext_equal(v_P: Program, xs: List[Value], ys: List[Value]): Boolean =
+      ((xs) match {
+        case Nil() => ((ys) match {
+            case Nil() => true
+            case _ => false
+          })
+        case Cons(x, rest) => ((ys) match {
+            case Nil() => false
+            case Cons(y, more) => (ext_equal(v_P, x, y) && all_ext_equal(v_P, rest, more))
+          })
+      })
 
     def append_pairs(xs: List[IdPair], ys: List[IdPair]): List[IdPair] =
       ((xs) match {
@@ -3679,6 +3824,15 @@ object Semantics {
         case Cons(Param(x, _), ps2) => ((qs) match {
             case Nil() => rho
             case Cons(Param(y, _), qs2) => Cons(IdPair(x, y), bind_pairs(ps2, qs2, rho))
+          })
+      })
+
+    def bind_pairs_seq(ps: List[Param], qs: List[Param], rho: List[IdPair]): List[IdPair] =
+      ((ps) match {
+        case Nil() => rho
+        case Cons(Param(x, _), ps2) => ((qs) match {
+            case Nil() => rho
+            case Cons(Param(y, _), qs2) => bind_pairs_seq(ps2, qs2, Cons(IdPair(x, y), rho))
           })
       })
 
@@ -4203,13 +4357,56 @@ object Semantics {
           case MapMerge(mask2, map12, map22) => join_pairs(pair_expr(rho, mask1, mask2), join_pairs(pair_expr(rho, map11, map12), pair_expr(rho, map21, map22)))
           case _ => None()
         })
+      case PropAnd(exprs1) =>
+        ((f) match {
+          case PropAnd(exprs2) => pair_exprs(rho, exprs1, exprs2)
+          case _ => None()
+        })
+      case PropOr(exprs1) =>
+        ((f) match {
+          case PropOr(exprs2) => pair_exprs(rho, exprs1, exprs2)
+          case _ => None()
+        })
+      case PropImplies(lhs1, rhs1) =>
+        ((f) match {
+          case PropImplies(lhs2, rhs2) => join_pairs(pair_expr(rho, lhs1, lhs2), pair_expr(rho, rhs1, rhs2))
+          case _ => None()
+        })
+      case PropNot(expr1) =>
+        ((f) match {
+          case PropNot(expr2) => pair_expr(rho, expr1, expr2)
+          case _ => None()
+        })
+      case PropEquals(lhs1, rhs1) =>
+        ((f) match {
+          case PropEquals(lhs2, rhs2) => join_pairs(pair_expr(rho, lhs1, lhs2), pair_expr(rho, rhs1, rhs2))
+          case _ => None()
+        })
+      case PropIf(cond1, thenn1, elze1) =>
+        ((f) match {
+          case PropIf(cond2, thenn2, elze2) => join_pairs(pair_expr(rho, cond1, cond2), join_pairs(pair_expr(rho, thenn1, thenn2), pair_expr(rho, elze1, elze2)))
+          case _ => None()
+        })
+      case PropAssume(pred1, body1) =>
+        ((f) match {
+          case PropAssume(pred2, body2) => join_pairs(pair_expr(rho, pred1, pred2), pair_expr(rho, body1, body2))
+          case _ => None()
+        })
+      case ExtEquals(lhs1, rhs1) =>
+        ((f) match {
+          case ExtEquals(lhs2, rhs2) => join_pairs(pair_expr(rho, lhs1, lhs2), pair_expr(rho, rhs1, rhs2))
+          case _ => None()
+        })
       case NoTree() =>
         ((f) match {
           case NoTree() => Some(Nil())
           case _ => None()
         })
-      case Choose(res1, tps1, tpe1, pred1) =>
-        None()
+      case Choose(res1, tps1, args1, tpe1, pred1) =>
+        ((f) match {
+          case Choose(res2, tps2, args2, tpe2, pred2) => join_pairs(pairs_if(((res1 == res2) && (tps1 == tps2))), join_pairs(pair_types(rho, tps1, tps2), join_pairs(pair_exprs(rho, args1, args2), join_pairs(pair_type(rho, tpe1, tpe2), pair_expr(Cons(IdPair(res1, res2), rho), pred1, pred2)))))
+          case _ => None()
+        })
       case Require(pred1, body1) =>
         ((f) match {
           case Require(pred2, body2) => join_pairs(pair_expr(rho, pred1, pred2), pair_expr(rho, body1, body2))
@@ -4385,7 +4582,7 @@ object Semantics {
         })
       case ADTType(sort1, args1) =>
         ((u) match {
-          case ADTType(sort2, args2) => join_pairs(pairs_if((sort1 == sort2)), pair_types(rho, args1, args2))
+          case ADTType(sort2, args2) => join_pairs(pairs_if((sort1 == sort2)), join_pairs(pairs_if((args1 == args2)), pair_types(rho, args1, args2)))
           case _ => None()
         })
       case RefinementType(id1, base1, prop1) =>
@@ -4405,7 +4602,7 @@ object Semantics {
         })
       case SigmaType(params1, to1) =>
         ((u) match {
-          case SigmaType(params2, to2) => join_pairs(pair_params(rho, params1, params2), pair_type(bind_pairs(params1, params2, rho), to1, to2))
+          case SigmaType(params2, to2) => join_pairs(pair_params(rho, params1, params2), pair_type(bind_pairs_seq(params1, params2, rho), to1, to2))
           case _ => None()
         })
       case ArrayType(base1) =>
@@ -4463,37 +4660,76 @@ object Semantics {
           })
       })
 
-    def equiv_value(v: Value, w: Value): Boolean =
-      ((v) match {
-        case TupleV(vs) => ((w) match {
-            case TupleV(ws) => equiv_values(vs, ws)
-            case _ => false
-          })
-        case ClosureV(ps, b, Env(tys, vars)) => ((w) match {
-            case ClosureV(qs, c, Env(tys2, vars2)) => ((tys == tys2) && ((join_pairs(pair_params(Nil(), ps, qs), pair_expr(bind_pairs(ps, qs, Nil()), b, c))) match {
-                case Some(pairs) => equiv_captures(pairs, vars, vars2)
-                case None() => false
-              }))
-            case _ => false
-          })
-        case SetV(t, xs) => ((w) match {
-            case SetV(u, ys) => ((t == u) && equiv_values(xs, ys))
-            case _ => false
-          })
-        case BagV(t, xs) => ((w) match {
-            case BagV(u, ys) => ((t == u) && equiv_bag(xs, ys))
-            case _ => false
-          })
-        case MapV(k, t, xs, d) => ((w) match {
-            case MapV(k2, t2, ys, e) => (((k == k2) && (t == t2)) && (equiv_map(xs, ys) && equiv_value(d, e)))
-            case _ => false
-          })
-        case ADTV(c, tps, vs) => ((w) match {
-            case ADTV(c2, tps2, ws) => (((c == c2) && (tps == tps2)) && equiv_values(vs, ws))
-            case _ => false
-          })
-        case _ => (v == w)
-      })
+    def equiv_value(v: Value, w: Value): Boolean = v match {
+      case IntV(_) =>
+        (v == w)
+      case BoolV(_) =>
+        (v == w)
+      case UnitV() =>
+        (v == w)
+      case CharV(_) =>
+        (v == w)
+      case RealV(_, _) =>
+        (v == w)
+      case StringV(_) =>
+        (v == w)
+      case BVV(_, _, _) =>
+        (v == w)
+      case FPV(_, _, _) =>
+        (v == w)
+      case RoundingModeV(_) =>
+        (v == w)
+      case TupleV(vs) =>
+        ((w) match {
+          case TupleV(ws) => equiv_values(vs, ws)
+          case _ => false
+        })
+      case ClosureV(ps, b, env) =>
+        ((env) match {
+          case Env(tys, vars) => ((w) match {
+              case ClosureV(qs, c, Env(tys2, vars2)) => ((tys == tys2) && ((join_pairs(pair_params(Nil(), ps, qs), pair_expr(bind_pairs(ps, qs, Nil()), b, c))) match {
+                  case Some(pairs) => equiv_captures(pairs, vars, vars2)
+                  case None() => false
+                }))
+              case _ => false
+            })
+        })
+      case SetV(t, xs) =>
+        ((w) match {
+          case SetV(u, ys) => ((t == u) && equiv_values(xs, ys))
+          case _ => false
+        })
+      case BagV(t, xs) =>
+        ((w) match {
+          case BagV(u, ys) => ((t == u) && equiv_bag(xs, ys))
+          case _ => false
+        })
+      case MapV(k, t, xs, d) =>
+        ((w) match {
+          case MapV(k2, t2, ys, e) => (((k == k2) && (t == t2)) && (equiv_map(xs, ys) && equiv_value(d, e)))
+          case _ => false
+        })
+      case ADTV(c, tps, vs) =>
+        ((w) match {
+          case ADTV(c2, tps2, ws) => (((c == c2) && (tps == tps2)) && equiv_values(vs, ws))
+          case _ => false
+        })
+      case PropV(t, env) =>
+        ((env) match {
+          case Env(tys, vars) => ((w) match {
+              case PropV(u, Env(tys2, vars2)) => ((tys == tys2) && ((pair_expr(Nil(), t, u)) match {
+                  case Some(pairs) => equiv_captures(pairs, vars, vars2)
+                  case None() => false
+                }))
+              case _ => false
+            })
+        })
+      case ArrayV(xs) =>
+        ((w) match {
+          case ArrayV(ys) => equiv_values(xs, ys)
+          case _ => false
+        })
+    }
 
     def equiv_values(vs: List[Value], ws: List[Value]): Boolean =
       ((vs) match {
@@ -4579,37 +4815,20 @@ object Semantics {
           })
       })
 
-    def respects_value_eq(v_P: Program, a: Value, b: Value, a2: Value, b2: Value): Boolean =
-      (!((equiv_value(a, a2) && equiv_value(b, b2))) || (value_eq(v_P, a, b) == value_eq(v_P, a2, b2)))
+    def respects_value_eq(v_P: Program, fuel: BigInt, a: Value, b: Value, a2: Value, b2: Value): Boolean =
+      (!((equiv_value(a, a2) && equiv_value(b, b2))) || (value_eq(v_P, fuel, a, b) == value_eq(v_P, fuel, a2, b2)))
 
-    def respects_set_contains(v_P: Program, xs: List[Value], v: Value, ys: List[Value], w: Value): Boolean =
-      (!((equiv_values(xs, ys) && equiv_value(v, w))) || (set_contains(v_P, xs, v) == set_contains(v_P, ys, w)))
+    def respects_set_contains(v_P: Program, fuel: BigInt, xs: List[Value], v: Value, ys: List[Value], w: Value): Boolean =
+      (!((equiv_values(xs, ys) && equiv_value(v, w))) || (set_contains(v_P, fuel, xs, v) == set_contains(v_P, fuel, ys, w)))
 
-    def respects_subset(v_P: Program, xs: List[Value], ys: List[Value], xs2: List[Value], ys2: List[Value]): Boolean =
-      (!((equiv_values(xs, xs2) && equiv_values(ys, ys2))) || (subset(v_P, xs, ys) == subset(v_P, xs2, ys2)))
+    def respects_subset(v_P: Program, fuel: BigInt, xs: List[Value], ys: List[Value], xs2: List[Value], ys2: List[Value]): Boolean =
+      (!((equiv_values(xs, xs2) && equiv_values(ys, ys2))) || (subset(v_P, fuel, xs, ys) == subset(v_P, fuel, xs2, ys2)))
 
-    def respects_bag_get(v_P: Program, xs: List[BagEntry], v: Value, ys: List[BagEntry], w: Value): Boolean =
-      (!((equiv_bag(xs, ys) && equiv_value(v, w))) || (bag_get(v_P, xs, v) == bag_get(v_P, ys, w)))
+    def respects_bag_get(v_P: Program, fuel: BigInt, xs: List[BagEntry], v: Value, ys: List[BagEntry], w: Value): Boolean =
+      (!((equiv_bag(xs, ys) && equiv_value(v, w))) || (bag_get(v_P, fuel, xs, v) == bag_get(v_P, fuel, ys, w)))
 
-    def respects_map_get(v_P: Program, xs: List[MapEntry], k: Value, d: Value, ys: List[MapEntry], l: Value, e: Value): Boolean =
-      (!((equiv_map(xs, ys) && (equiv_value(k, l) && equiv_value(d, e)))) || equiv_result(map_get(v_P, xs, k, d), map_get(v_P, ys, l, e)))
-
-    def respects_quantifier(v_P: Program, fuel: BigInt, env: Env, params: List[Param], body: Expr, env2: Env, params2: List[Param], body2: Expr): Boolean =
-      (!(equiv_value(ClosureV(params, body, env), ClosureV(params2, body2, env2))) || (forall_result(v_P, fuel, env, params, body) == forall_result(v_P, fuel, env2, params2, body2)))
-
-    def lookup_vars(vars: List[Binding], ids: List[Id]): Result[List[Binding]] =
-      ((ids) match {
-        case Nil() => Ok(Nil())
-        case Cons(x, rest) => lookup_var(vars, x) match {
-            case Ok(v) => lookup_vars(vars, rest) match {
-              case Ok(bs) => Ok(Cons(Binding(x, v), bs))
-              case Stuck() => Stuck()
-              case OutOfFuel() => OutOfFuel()
-            }
-            case Stuck() => Stuck()
-            case OutOfFuel() => OutOfFuel()
-          }
-      })
+    def respects_map_get(v_P: Program, fuel: BigInt, xs: List[MapEntry], k: Value, d: Value, ys: List[MapEntry], l: Value, e: Value): Boolean =
+      (!((equiv_map(xs, ys) && (equiv_value(k, l) && equiv_value(d, e)))) || equiv_result(map_get(v_P, fuel, xs, k, d), map_get(v_P, fuel, ys, l, e)))
 
     def eval_cases(v_P: Program, fuel: BigInt, env: Env, v: Value, cases: List[MatchCase], none: Result[Value]): Result[Value] =
       ((cases) match {
@@ -4676,7 +4895,7 @@ object Semantics {
             case _ => Stuck()
           })
         case LiteralPattern(b, lit) => eval(v_P, fuel, env, lit) match {
-            case Ok(l) => value_eq(v_P, v, l) match {
+            case Ok(l) => value_eq(v_P, fuel, v, l) match {
               case Ok(same) => (if (same) {
                 Ok(Some(bind_binder(b, v, Nil())))
               } else {
@@ -5064,5 +5283,8 @@ object Semantics {
             case _ => None()
           })
       })
+
+    def respects_has_type(v_P: Program, env: Env, x: Id, v: Value, tpe: Type, env2: Env, y: Id, w: Value, tpe2: Type): Boolean =
+      (!((equiv_value(v, w) && equiv_value(ClosureV(Cons(Param(x, tpe), Nil()), UnitLiteral(), env), ClosureV(Cons(Param(y, tpe2), Nil()), UnitLiteral(), env2)))) || (has_type(v_P, env, v, tpe) == has_type(v_P, env2, w, tpe2)))
   }
 }

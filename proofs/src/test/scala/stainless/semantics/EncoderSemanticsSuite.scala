@@ -19,6 +19,12 @@ import generated.{Semantics => S}
   * it, with Inox's (the same evaluator, on Inox's expressions only). The encoder drops the checks
   * that Stainless proves with its VCs, so the statement assumes them: when the Stainless program
   * doesn't get stuck, both give the same result for the same fuel.
+  *
+  * On the same runs, it also checks the evaluators against the semantics: Stainless's
+  * `RecursiveEvaluator` and `CodeGenEvaluator` on the extracted program against Stainless's
+  * semantics, and Inox's `RecursiveEvaluator` on the encoded program against Inox's. An evaluator
+  * that gives a value must give the semantics' value, and one that fails at run time (a violated
+  * contract, a match error, a division by zero) must be where the semantics gets stuck.
   */
 class EncoderSemanticsSuite extends AnyFunSuite with InputUtils {
 
@@ -145,7 +151,8 @@ class EncoderSemanticsSuite extends AnyFunSuite with InputUtils {
         list(c.fields.map(vd => S.Param(vd.id, tpe(vd.tpe).getOrElse(S.UnitType()))))))),
       list(syms.sorts.values.toSeq.map(s => S.Sort(s.id, list(s.tparams.map(_.id)), opt(s.invariant.map(_.id)), opt(s.equality.map(_.id))))),
       S.Nil(),
-      S.NoFunctionEquality())
+      S.NoFunctionEquality(),
+      S.PartialFunctions())
   }
 
   object Inox extends Translation {
@@ -223,12 +230,15 @@ class EncoderSemanticsSuite extends AnyFunSuite with InputUtils {
       case JVMLShiftRight(a, b) => scala.Some(for (x <- expr(a); y <- expr(b)) yield S.JVMLShiftRight(x, y))
       case NoTree(_) => scala.Some(scala.Some(S.NoTree()))
       case c @ Choose(res, pred) =>
-        // The type arguments of the uninterpreted function that `InoxEncoder` makes of it
-        val tps = current match {
-          case scala.Some(fd) if fd.fullBody eq c => fd.tparams.map(_.tp)
-          case _ => exprOps.chooseCall(c).tps
+        // The type and value arguments of the uninterpreted function that `InoxEncoder` makes of it
+        val (tps, args) = current match {
+          case scala.Some(fd) if fd.fullBody eq c => (fd.tparams.map(_.tp), fd.params.map(_.toVariable))
+          case _ =>
+            val call = exprOps.chooseCall(c)
+            (call.tps, call.args)
         }
-        scala.Some(for (ts <- all(tps.map(tpe)); t <- tpe(res.tpe); p <- expr(pred)) yield S.Choose(res.id, ts, t, p))
+        scala.Some(for (ts <- all(tps.map(tpe)); as <- all(args.map(expr)); t <- tpe(res.tpe); p <- expr(pred))
+          yield S.Choose(res.id, ts, as, t, p))
       case Annotated(b, _) => scala.Some(expr(b).map(S.Annotated(_)))
       case Decreases(_, b) => scala.Some(expr(b).map(S.Decreases(_)))
       case FiniteArray(elems, _) => scala.Some(all(elems.map(expr)).map(S.FiniteArray(_)))
@@ -252,20 +262,27 @@ class EncoderSemanticsSuite extends AnyFunSuite with InputUtils {
   val fuel = BigInt(40)
 
   object Sem extends S.Evaluator {
-    def forall_result(P: S.Program, fuel: BigInt, env: S.Env, params: S.List[S.Param], body: S.Expr): S.Result[S.Value] =
-      throw Unsupported()
-    def holds(P: S.Program, env: S.Env, prop: S.Expr): Boolean = eval(P, EncoderSemanticsSuite.this.fuel, env, prop) == S.Ok(S.BoolV(true))
+    def prop_holds(P: S.Program, env: S.Env, t: S.Expr): Boolean = throw Unsupported()
+    def prop_fails(P: S.Program, env: S.Env, t: S.Expr): Boolean = throw Unsupported()
+    def fails(P: S.Program, env: S.Env, prop: S.Expr): Boolean = throw Unsupported()
+    // evaluation asks no question of types
+    def has_type(P: S.Program, env: S.Env, v: S.Value, t: S.Type): Boolean = throw Unsupported()
+    def ext_equal(P: S.Program, a: S.Value, b: S.Value): Boolean = throw Unsupported()
+    // whether a predicate holds, with the fuel of the evaluation
+    private def truth(r: S.Result[S.Value]): Boolean = r match {
+      case S.Ok(S.BoolV(b)) => b
+      case S.Ok(_: S.PropV) => throw Unsupported()
+      case _ => false
+    }
+    def holds(P: S.Program, env: S.Env, prop: S.Expr): Boolean = truth(eval(P, EncoderSemanticsSuite.this.fuel, env, prop))
     def invariant_holds(P: S.Program, f: inox.Identifier, args: S.List[S.Type], tenv: S.List[S.TypeBinding], v: S.Value): Boolean =
-      call(P, EncoderSemanticsSuite.this.fuel, f, args, tenv, S.Cons(v, S.Nil())) == S.Ok(S.BoolV(true))
+      truth(call(P, EncoderSemanticsSuite.this.fuel, f, args, tenv, S.Cons(v, S.Nil())))
     def function_has_type(P: S.Program, env: S.Env, f: S.Value, from: S.List[S.Type], to: S.Type): Boolean = throw Unsupported()
     def pi_has_type(P: S.Program, env: S.Env, f: S.Value, ps: S.List[S.Param], to: S.Type): Boolean = throw Unsupported()
-    def closures_equal(P: S.Program, f: S.Value, g: S.Value): S.Result[Boolean] = throw Unsupported()
-    // the equality of a sort, with the fuel of the evaluation
-    def adt_equal(P: S.Program, f: inox.Identifier, tps: S.List[S.Type], a: S.Value, b: S.Value): S.Result[Boolean] =
-      call(P, EncoderSemanticsSuite.this.fuel, f, tps, S.Nil(), S.Cons(a, S.Cons(b, S.Nil()))) match {
-        case S.Ok(S.BoolV(same)) => S.Ok(same)
-        case _ => S.Stuck()
-      }
+    def function_terminates(P: S.Program, env: S.Env, f: S.Value, from: S.List[S.Type]): Boolean = throw Unsupported()
+    def has_shape(P: S.Program, env: S.Env, v: S.Value, t: S.Type): Boolean = throw Unsupported()
+    def function_has_shape(P: S.Program, env: S.Env, f: S.Value, from: S.List[S.Type], to: S.Type): Boolean = throw Unsupported()
+    def pi_terminates(P: S.Program, env: S.Env, f: S.Value, ps: S.List[S.Param]): Boolean = throw Unsupported()
   }
 
   /** Values equal up to closures, whose bodies the encoder changes, and arrays, which the encoder
@@ -323,6 +340,29 @@ class EncoderSemanticsSuite extends AnyFunSuite with InputUtils {
   enum Outcome {
     case Agree, SourceStuck, Skipped
     case Differ(msg: String)
+  }
+
+  private val maxCalls = 20000
+
+  /** Whether the evaluator's result `r` on a run is the semantics' result `sem`; `None` when the
+    * evaluator can't tell (it isn't implemented for the expression, or it hit its call limit). */
+  private def evaluatorAgrees(r: inox.evaluators.EvaluationResults.Result[?], sem: S.Result[S.Value], P: S.Program,
+                              value: Any => scala.Option[S.Result[S.Value]]): scala.Option[Boolean] = {
+    import inox.evaluators.EvaluationResults._
+    r match {
+      case RuntimeError(msg) if msg.startsWith("Exceeded") => scala.None
+      case EvaluatorError(_) => scala.None
+      case RuntimeError(_) => scala.Some(sem == S.Stuck())
+      case Successful(v) => value(v) match {
+        // up to the semantics' equality, under which maps are equal whatever the entries that give
+        // the default, and up to closures, which `same` takes as equal
+        case scala.Some(w) => scala.Some(same(w, sem) || ((w, sem) match {
+          case (S.Ok(a), S.Ok(b)) => Sem.value_eq(P, fuel, a, b) == S.Ok(true)
+          case _ => false
+        }))
+        case scala.None => scala.None
+      }
+    }
   }
 
   /** The benchmarks to run on; `-Dsemantics-files=a.scala,b.scala` names others, relative to
@@ -543,6 +583,23 @@ class EncoderSemanticsSuite extends AnyFunSuite with InputUtils {
       .filter(fd => fd.tparams.isEmpty && !fd.flags.exists(_.name == "library") && closed(fd.id))
       .sortBy(_.id.name)
 
+    // The evaluators, with a bound on their calls as the semantics has its fuel
+    val evalCtx = stainless.TestContext(inox.Options(Seq(inox.evaluators.optMaxCalls(maxCalls))))
+    val stainlessEvaluators = Seq(
+      "Stainless's RecursiveEvaluator" -> evaluators.RecursiveEvaluator(program, evalCtx),
+      "Stainless's CodeGenEvaluator" -> evaluators.CodeGenEvaluator(program, evalCtx))
+    val inoxEvaluator = inox.evaluators.RecursiveEvaluator(encoded, evalCtx)
+    // The value of a literal of the evaluators, in the semantics
+    def sourceValue(v: Any) = Stainless.expr(v.asInstanceOf[stainless.trees.Expr])(using program.symbols)
+      .map(Sem.eval(sourceP, fuel, S.Env(S.Nil(), S.Nil()), _))
+    def targetValue(v: Any) = Inox.expr(v.asInstanceOf[inox.trees.Expr])(using encoded.symbols)
+      .map(Sem.eval(targetP, fuel, S.Env(S.Nil(), S.Nil()), _))
+    // A `choose` has the value that a model gives in the semantics, and none here, where the
+    // program has no model, while the evaluators look for one
+    def chooses(id: inox.Identifier): Boolean = (program.symbols.transitiveCallees(id) + id).exists { c =>
+      stainless.trees.exprOps.exists { case _: stainless.trees.Choose => true; case _ => false }(program.symbols.getFunction(c).fullBody)
+    }
+
     val rnd = new scala.util.Random(seed)
     val counts = scala.collection.mutable.Map[String, Int]().withDefaultValue(0)
     val failures = scala.collection.mutable.ListBuffer[String]()
@@ -560,12 +617,29 @@ class EncoderSemanticsSuite extends AnyFunSuite with InputUtils {
             if (!preHolds) Outcome.Skipped
             else {
               val src = Sem.eval(sourceP, fuel, S.Env(S.Nil(), S.Nil()), Stainless.expr(call).get)
+              val label = s"${fd.id.name}(${args.flatten.mkString(", ")})"
+              if (src != S.OutOfFuel() && !chooses(fd.id)) for ((name, ev) <- stainlessEvaluators) {
+                evaluatorAgrees(ev.eval(call), src, sourceP, sourceValue) match {
+                  case scala.Some(true) => counts(name) += 1
+                  case scala.Some(false) => failures += s"$label: $name gives ${ev.eval(call)}, Stainless's semantics $src"
+                  case scala.None =>
+                }
+              }
               if (src == S.Stuck()) Outcome.SourceStuck
               else {
-                val tgtCall = encoder.encode(call)
-                val tgt = Sem.eval(targetP, fuel, S.Env(S.Nil(), S.Nil()), Inox.expr(tgtCall.asInstanceOf[inox.trees.Expr])(using encoded.symbols).get)
+                val tgtCall = encoder.encode(call).asInstanceOf[inox.trees.Expr]
+                val tgt = Sem.eval(targetP, fuel, S.Env(S.Nil(), S.Nil()), Inox.expr(tgtCall)(using encoded.symbols).get)
+                if (tgt != S.OutOfFuel() && !chooses(fd.id)) {
+                  val name = "Inox's RecursiveEvaluator"
+                  val r = inoxEvaluator.eval(tgtCall)
+                  evaluatorAgrees(r, tgt, targetP, targetValue) match {
+                    case scala.Some(true) => counts(name) += 1
+                    case scala.Some(false) => failures += s"$label: $name gives $r on the encoded program, Inox's semantics $tgt"
+                    case scala.None =>
+                  }
+                }
                 if (same(src, tgt)) Outcome.Agree
-                else Outcome.Differ(s"${fd.id.name}(${args.flatten.mkString(", ")}): Stainless gives $src, Inox gives $tgt")
+                else Outcome.Differ(s"$label: Stainless gives $src, Inox gives $tgt")
               }
             }
           } catch {
@@ -579,7 +653,9 @@ class EncoderSemanticsSuite extends AnyFunSuite with InputUtils {
       }
     }
     (s"${entries.size} functions in the fragment of ${program.symbols.functions.size}; " +
-      s"runs: ${counts("Agree")} agree, ${counts("SourceStuck")} where Stainless is stuck, ${counts("Skipped")} skipped, ${counts("differ")} differ",
+      s"runs: ${counts("Agree")} agree, ${counts("SourceStuck")} where Stainless is stuck, ${counts("Skipped")} skipped, ${counts("differ")} differ; " +
+      s"agreeing with the semantics: ${counts("Stainless's RecursiveEvaluator")} runs of Stainless's RecursiveEvaluator, " +
+      s"${counts("Stainless's CodeGenEvaluator")} of its CodeGenEvaluator, ${counts("Inox's RecursiveEvaluator")} of Inox's RecursiveEvaluator",
       failures.toSeq)
   }
 }

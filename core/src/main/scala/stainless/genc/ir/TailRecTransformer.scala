@@ -3,7 +3,6 @@ package genc
 package ir
 
 import inox.collections.*
-import inox.utils.UniqueCounter
 
 import PrimitiveTypes.{ PrimitiveType => PT, _ } // For desambiguation
 import Literals._
@@ -71,82 +70,107 @@ final class TailRecTransformer(val ctx: inox.Context) extends Transformer(SIR, T
     functionRefs.contains(fd) && functionRefs.filter(_ == fd).size == tailFunctionRefs.filter(_ == fd).size
   }
 
-  /* Rewrite a tail recursive function to a labelled block iterated with `goto`.
-  *  Example:
-  *  def fib(n: Int, i: Int = 0, j: Int = 1): Int =
-  *    if (n == 0)
-  *      return i
-  *    else
-  *      return fib(n-1, j, i+j)
-  *
-  *  ==>
-  *
-  *  def fib(n: Int, i: Int = 0, j: Int = 1): Int = {
-  *
-  *    var n$ = n
-  *    var i$ = i
-  *    var j$ = j
-  *    someLabel:
-  *      if (n$ == 0) {
-  *        return i$
-  *      } else {
-  *        val n$1 = n$ - 1
-  *        val i$1 = j$
-  *        val j$1 = i$ + j$
-  *        n$ = n$1
-  *        i$ = i$1
-  *        j$ = j$1
-  *        goto someLabel
-  *      }
-  * }
-  * Steps:
-  * - Create a new variable for each parameter of the function
-  * - Replace existing parameter references with the new variables
-  * - Replace the recursive return with variable assignments (updating the state) and a `goto`
-  *
-  * Note: no enclosing `while (true)` is needed — every path ends in either a `goto` back to
-  * the label (a recursive step) or a `return` (the base case), so the backward `goto` alone
-  * drives the iteration. Emitting a `while (true)` would be redundant and, worse, would turn a
-  * missing base-case `return` into an infinite loop rather than a benign fall-through return.
-  */
-  private def rewriteToALabelledLoop(fd: FunDef): FunDef = fd.body match {
+  /** Rewrites a tail-recursive function into a `while (true)` loop.
+    *
+    * Example:
+    * {{{
+    * def fib(n: Int, i: Int = 0, j: Int = 1): Int =
+    *   if (n == 0)
+    *     return i
+    *   else
+    *     return fib(n-1, j, i+j)
+    *
+    * ==>
+    *
+    * def fib(n: Int, i: Int = 0, j: Int = 1): Int = {
+    *   var n$ = n
+    *   var i$ = i
+    *   var j$ = j
+    *   while (true) {
+    *     if (n$ == 0) {
+    *       return i$
+    *     } else {
+    *       val n$1 = n$ - 1
+    *       val i$1 = j$
+    *       val j$1 = i$ + j$
+    *       n$ = n$1
+    *       i$ = i$1
+    *       j$ = j$1
+    *       continue
+    *     }
+    *   }
+    * }
+    * }}}
+    *
+    * Steps:
+    *  - Create a new variable for each parameter of the function.
+    *  - Replace existing parameter references with the new variables.
+    *  - Replace each recursive return with assignments to the new variables and a jump to the next
+    *    iteration: a `continue`, or a `goto` to a label put before the loop when the call is inside
+    *    a nested loop, where a `continue` would restart that nested loop instead.
+    *  - For a Unit function, end the loop body with a `return`, so that a base case that reaches the
+    *    end of the body leaves the function. Non-Unit functions need none: the Normaliser puts a
+    *    `return` at the end of every path of their bodies.
+    */
+  private def rewriteToALoop(fd: FunDef): FunDef = fd.body match {
     case FunBodyAST(body) =>
-      val newParams = fd.params.map(p => ValDef(freshId(p.id), p.typ, isVar = true))
+      val newParams = fd.params.map(p => ValDef(freshNames(p.id), p.typ, isVar = true))
       val newParamMap = fd.params.zip(newParams).toOrderedMap
-      val labelName = freshId("label")
+      lazy val labelName = freshNames("label")
       val bodyWithNewParams = replaceBindings(newParamMap, body)
-      // No terminating `return` is added on the base-case path: a Unit-returning function
-      // becomes a C `void` function, and reaching the end of its body is already a normal
-      // return. (Non-Unit functions have an explicit `return <value>` on every base-case path.)
       val declarations = newParamMap.toList.map { case (old, nw) => Decl(nw, Some(Binding(old))) }
-      val newBody = replaceRecursiveCalls(fd, bodyWithNewParams, newParams.toList, labelName)
-      val newBodyWithALabel = Labeled(labelName, newBody)
-      FunDef(fd.id, fd.returnType, fd.ctx, fd.params, FunBodyAST(Block(declarations :+ newBodyWithALabel)), fd.isExported, fd.isPure)
+      val (newBody, usesLabel) = replaceRecursiveCalls(fd, bodyWithNewParams, newParams.toList, labelName)
+      val loopBody =
+        if fd.returnType.isUnitType then buildBlock(Seq(newBody, Return(Lit(UnitLit))))
+        else newBody
+      val loop = While(True, loopBody)
+      val labelledLoop = if usesLabel then Labeled(labelName, loop) else loop
+      FunDef(fd.id, fd.returnType, fd.ctx, fd.params, FunBodyAST(Block(declarations :+ labelledLoop)), fd.isExported, fd.isPure)
     case _ => fd
   }
 
-  private def replaceRecursiveCalls(fd: FunDef, body: Expr, valdefs: List[ValDef], labelName: String): Expr = {
-    val replacer = new Transformer(from, from) with NoEnv {
-      override def recImpl(e: Expr)(using Env): (Expr, Env) = e match {
+  /** Replaces the recursive returns in `body` with assignments to `valdefs` followed by a jump to the
+    * next iteration of the loop that `rewriteToALoop` puts around `body`. Returns the new body and
+    * whether one of the jumps is a `goto labelName`.
+    */
+  private def replaceRecursiveCalls(fd: FunDef, body: Expr, valdefs: List[ValDef], labelName: => String): (Expr, Boolean) = {
+    var usesLabel = false
+    val replacer = new Transformer(from, from) {
+      /** Whether the expression is inside a loop of `body`, to which a `continue` would apply. */
+      type Env = Boolean
+      val Ø = false
+
+      override def recImpl(e: Expr)(using inNestedLoop: Env): (Expr, Env) = e match {
+        case While(cond, loopBody) =>
+          While(this.rec(cond), this.rec(loopBody)(using true)) -> inNestedLoop
         case Return(App(FunVal(fdcall), _, args)) if fdcall == fd && args.length == valdefs.length =>
-          val tmpValDefs = valdefs.map(vd => ValDef(freshId(vd.id), vd.typ, isVar = false))
+          val tmpValDefs = valdefs.map(vd => ValDef(freshNames(vd.id), vd.typ, isVar = false))
           val tmpDecls = tmpValDefs.zip(args).map { case (vd, arg) => Decl(vd, Some(arg)) }
           val valdefAssign = valdefs.zip(tmpValDefs).map { case (vd, tmp) => Assign(Binding(vd), Binding(tmp)) }
-          Block(tmpDecls ++ valdefAssign :+ Goto(labelName)) -> ()
+          val jump =
+            if inNestedLoop then
+              usesLabel = true
+              Goto(labelName)
+            else Continue
+          Block(tmpDecls ++ valdefAssign :+ jump) -> inNestedLoop
         case Return(App(FunVal(fdcall), _, _)) if fdcall == fd && fd.returnType.isUnitType =>
-          Return(Lit(UnitLit)) -> ()
+          Return(Lit(UnitLit)) -> inNestedLoop
         case _ =>
           super.recImpl(e)
       }
     }
-    replacer(body)
+    val newBody = replacer(body)
+    (newBody, usesLabel)
   }
 
   /* Replace the bindings in the function body with the mapped variables */
   private def replaceBindings(mapping: Map[ValDef, ValDef], funBody: Expr): Expr = {
     val replacer = new Transformer(from, from) with NoEnv {
-      override protected def rec(vd: ValDef)(using Env): to.ValDef =
-        mapping.getOrElse(vd, vd)
+      // Only the bindings: the fields of a class are ValDefs too, and one may be equal to a parameter
+      override protected def recImpl(e: Expr)(using Env): (to.Expr, Env) = e match {
+        case Binding(vd) if mapping.contains(vd) => Binding(mapping(vd)) -> ()
+        case _ => super.recImpl(e)
+      }
     }
     replacer(funBody)
   }
@@ -160,11 +184,13 @@ final class TailRecTransformer(val ctx: inox.Context) extends Transformer(SIR, T
   }
 
   override protected def rec(prog: from.Prog)(using Unit): to.Prog = {
+    // The variables and the labels of the loops get names that the program does not use
+    freshNames.reserve(prog)
     super.rec {
       val newFdsMap = prog.functions.map { fd => 
         val fdWithTailRecUnitInReturn = putTailRecursiveUnitCallInReturn(fd)
         if isTailRecursive(fdWithTailRecUnitInReturn) then
-          val fdRewrittenToLoop = rewriteToALabelledLoop(fdWithTailRecUnitInReturn)
+          val fdRewrittenToLoop = rewriteToALoop(fdWithTailRecUnitInReturn)
           // val irPrinter = IRPrinter(SIR)
           // print(irPrinter.apply(newFd)(using irPrinter.Context(0)))
           fd -> fdRewrittenToLoop
@@ -176,7 +202,5 @@ final class TailRecTransformer(val ctx: inox.Context) extends Transformer(SIR, T
     }
   }
 
-  private def freshId(id: String): to.Id = id + "_" + freshCounter.next(id)
-
-  private val freshCounter = new UniqueCounter[String]()
+  private val freshNames = new FreshNames[from.type](from)
 }
