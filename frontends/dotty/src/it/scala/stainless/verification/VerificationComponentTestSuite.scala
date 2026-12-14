@@ -23,7 +23,9 @@ trait VerificationComponentTestSuite extends ComponentTestSuite { self =>
 
   def testPosAll(dir: String, lp: LoadedPrograms, identifierFilter: Identifier => Boolean = _ => true): Unit =
     testAll(dir, lp, identifierFilter) { (analysis, reporter, _, _) =>
-      assert(analysis.toReport.stats.validFromCache == 0, "no cache should be used for these tests")
+      // The VCs come from the cache only when the run shares one on purpose (see TestContext.vcCacheDir)
+      if (TestContext.vcCacheDir.isEmpty)
+        assert(analysis.toReport.stats.validFromCache == 0, "no cache should be used for these tests")
       val errLines = prettyInvalidVCs(analysis)
       if (errLines.nonEmpty) {
         fail(errLines.mkString("\n"))
@@ -181,7 +183,7 @@ trait VerificationComponentTestSuite extends ComponentTestSuite { self =>
 object VerificationComponentTestSuite {
   type LoadedProgramsWithCheckFiles = LoadedProgramsWithResource[CheckFilesUtils.LoadingResult]
 
-  def loadProgramsWithCheckFiles(dir: String, recursive: Boolean = false, keepOnly: String => Boolean = _ => true): LoadedProgramsWithCheckFiles =
+  def loadProgramsWithCheckFiles(dir: String, recursive: Boolean = false, keepOnly: String => Boolean = ComponentTestSuite.keepAll): LoadedProgramsWithCheckFiles =
     ComponentTestSuite.loadProgramsWithResource(dir, recursive, keepOnly) { lp =>
       // Note the units also contains the Stainless library in form of tasty files which we are not interested in
       CheckFilesUtils.load(lp.unitsWithFile.map(_._2).filter(_.getPath.endsWith(".scala")))

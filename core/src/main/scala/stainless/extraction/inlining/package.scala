@@ -21,22 +21,12 @@ package object inlining {
   }
 
   def extractor(using inox.Context) = {
+    utils.NamedPipeline("DispatchFlattening", DispatchFlattening(trees)) `andThen`
     utils.NamedPipeline("FunctionSpecialization", FunctionSpecialization(trees)) `andThen`
     utils.NamedPipeline("UnfoldOpaque", UnfoldOpaque(trees)) `andThen`
     utils.NamedPipeline("CallSiteInline", CallSiteInline(trees)) `andThen`
     utils.NamedPipeline("ChooseInjector", ChooseInjector(trees)) `andThen`
     utils.NamedPipeline("ChooseEncoder", ChooseEncoder(trees, trees)) `andThen`
     utils.NamedPipeline("FunctionInlining", FunctionInlining(trees, trace.trees))
-  }
-
-  def fullExtractor(using inox.Context) = extractor `andThen` nextExtractor
-  def nextExtractor(using inox.Context) = trace.fullExtractor
-
-  def phaseSemantics(using inox.Context): inox.SemanticsProvider { val trees: inlining.trees.type } = {
-    extraction.phaseSemantics(inlining.trees)(fullExtractor)
-  }
-
-  def nextPhaseSemantics(using inox.Context): inox.SemanticsProvider { val trees: trace.trees.type } = {
-    trace.phaseSemantics
   }
 }

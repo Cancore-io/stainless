@@ -3,6 +3,8 @@
 package stainless
 package ast
 
+import inox.collections.*
+
 trait TreeDeconstructor extends inox.ast.TreeDeconstructor {
   protected val s: Trees
   protected val t: Trees
@@ -188,7 +190,7 @@ trait TreeDeconstructor extends inox.ast.TreeDeconstructor {
     case s.LargeArray(elems, default, size, base) =>
       val (keys, values) = elems.toSeq.unzip
       (Seq(), Seq(), values :+ default :+ size, Seq(base), Seq(), {
-        case (_, _, es :+ nd :+ ns, tps, _) => t.LargeArray((keys zip es).toMap, nd, ns, tps.head)
+        case (_, _, es :+ nd :+ ns, tps, _) => t.LargeArray((keys zip es).toOrderedMap, nd, ns, tps.head)
         case (_, _, _, _, _) => throw new MatchError("Unexpected pattern")
       })
 
@@ -246,6 +248,9 @@ trait TreeDeconstructor extends inox.ast.TreeDeconstructor {
     case s.PartialEval => (Seq(), Seq(), Seq(), (_, _, _) => t.PartialEval)
     case s.Wrapping => (Seq(), Seq(), Seq(), (_, _, _) => t.Wrapping)
     case s.Template => (Seq(), Seq(), Seq(), (_, _, _) => t.Template)
+    case s.CheckSatPrecondition => (Seq(), Seq(), Seq(), (_, _, _) => t.CheckSatPrecondition)
+    case s.RequireWitness(call) => (Seq(), Seq(call), Seq(), (_, es, _) => t.RequireWitness(es(0)))
+    case s.SizeOf(sort) => (Seq(sort), Seq(), Seq(), (ids, _, _) => t.SizeOf(ids.head))
     case s.TerminationStatus(status) => (Seq(), Seq(), Seq(), (_, _, _) => t.TerminationStatus(status))
     case _ => super.deconstruct(f)
   }
@@ -255,7 +260,7 @@ class ConcreteTreeDeconstructor(override val s: Trees, override val t: Trees) ex
 
 trait Deconstructors extends inox.ast.Deconstructors { self: Trees =>
 
-  override def getDeconstructor(that: inox.ast.Trees): inox.ast.TreeDeconstructor { val s: self.type; val t: that.type } = that match {
+  override protected def getDeconstructor(that: inox.ast.Trees): inox.ast.TreeDeconstructor { val s: self.type; val t: that.type } = that match {
     case tree: (Trees & that.type) => // The `& that.type` trick allows to convince scala that `tree` and `that` are actually equal...
       class DeconstructorImpl(override val s: self.type, override val t: tree.type & that.type) extends ConcreteTreeDeconstructor(s, t)
       new DeconstructorImpl(self, tree)

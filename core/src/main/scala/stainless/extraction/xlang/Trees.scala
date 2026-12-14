@@ -4,6 +4,9 @@ package stainless
 package extraction
 package xlang
 
+import inox.collections.*
+
+
 trait Trees extends innerclasses.Trees { self =>
 
   case object Ignore extends Flag("ignore", Seq.empty)
@@ -48,8 +51,8 @@ trait Trees extends innerclasses.Trees { self =>
 
   /** The instantiation of the type parameters of the ancestors of the class type `ct`, and of their enclosing classes. */
   def ancestorsTypeSubst(ct: ClassType, outerSubst: Map[TypeParameter, Type])(using s: Symbols): Map[TypeParameter, Type] = {
-    val subst = ct.lookupClass.toSeq.flatMap(tcd => tcd +: tcd.ancestors).flatMap(_.tpSubst).toMap
-    subst.view.mapValues(typeOps.instantiateType(_, outerSubst)).toMap ++ outerSubst
+    val subst = ct.lookupClass.toSeq.flatMap(tcd => tcd +: tcd.ancestors).flatMap(_.tpSubst).toOrderedMap
+    subst.view.mapValues(typeOps.instantiateType(_, outerSubst)).toOrderedMap ++ outerSubst
   }
 
   /** The instantiation of the type parameters of the classes enclosing the member class `id`, given by its outer instance `path`.
@@ -60,11 +63,11 @@ trait Trees extends innerclasses.Trees { self =>
     * of ancestors of its enclosing class, whose type parameters the type of the outer instance instantiates as well.
     */
   def outerTypeSubst(path: Expr, id: Identifier)(using s: Symbols): Map[TypeParameter, Type] =
-    if (ownerOf(id).isEmpty) Map.empty
+    if (ownerOf(id).isEmpty) OrderedMap.empty
     else widenTypeParameter(path) match {
       // The enclosing class may itself be a member class
       case pct: ClassType => ancestorsTypeSubst(pct, memberTypeSubst(path))
-      case _ => Map.empty
+      case _ => OrderedMap.empty
     }
 
   /** The instantiation of the type parameters of the classes enclosing the class `id` within `id`, and of the
@@ -72,9 +75,9 @@ trait Trees extends innerclasses.Trees { self =>
   def enclosingTypeSubst(id: Identifier)(using s: Symbols): Map[TypeParameter, Type] = ownerOf(id) match {
     case Some(owner) => s.lookupClass(owner) match {
       case Some(ocd) => ancestorsTypeSubst(ClassType(owner, ocd.typeArgs), enclosingTypeSubst(owner))
-      case None => Map.empty
+      case None => OrderedMap.empty
     }
-    case None => Map.empty
+    case None => OrderedMap.empty
   }
 
   override protected def memberTypeSubst(e: Expr)(using s: Symbols): Map[TypeParameter, Type] = {
@@ -84,9 +87,9 @@ trait Trees extends innerclasses.Trees { self =>
       case ct: ClassType => enclosingTypeSubst(ct.id)
       case AnnotatedType(tpe, _) => rec(tpe)
       case RefinementType(vd, _) => rec(vd.tpe)
-      case _ => Map.empty
+      case _ => OrderedMap.empty
     }
-    if (!isMemberClassType(widenTypeParameter(e))) Map.empty
+    if (!isMemberClassType(widenTypeParameter(e))) OrderedMap.empty
     else rec(e.getTpe(stripRefinements = false)).filter { case (tp, tpe) => tp != tpe }
   }
 
@@ -157,7 +160,7 @@ trait Trees extends innerclasses.Trees { self =>
     def allTypeDefs: Seq[Identifier] = modules.flatMap(_.allTypeDefs) ++ typeDefs
   }
 
-  override def getDeconstructor(that: inox.ast.Trees): inox.ast.TreeDeconstructor { val s: self.type; val t: that.type } = that match {
+  override protected def getDeconstructor(that: inox.ast.Trees): inox.ast.TreeDeconstructor { val s: self.type; val t: that.type } = that match {
     case tree: (Trees & that.type) => // The `& that.type` trick allows to convince scala that `tree` and `that` are actually equal...
       class DeconstructorImpl(override val s: self.type, override val t: tree.type & that.type) extends ConcreteTreeDeconstructor(s, t)
       new DeconstructorImpl(self, tree)

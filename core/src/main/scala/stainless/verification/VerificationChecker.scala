@@ -3,6 +3,9 @@
 package stainless
 package verification
 
+import inox.collections.*
+
+
 import inox.Options
 import inox.solvers.*
 import stainless.transformers.LatticesSimplifier
@@ -17,6 +20,7 @@ object optSilent extends inox.FlagOptionDef("silent-verification", false)
 object optFailEarly extends inox.FlagOptionDef("fail-early", false)
 object optFailInvalid extends inox.FlagOptionDef("fail-invalid", false)
 object optVCCache extends inox.FlagOptionDef("vc-cache", true)
+object optRecheckUnknownVCs extends inox.FlagOptionDef("recheck-unknown-vcs", false)
 object optSimplifier extends inox.OptionDef[SimplifierKind] {
   override val name: String = "simplifier"
 
@@ -85,17 +89,13 @@ trait VerificationChecker { self =>
 
   protected def createFactory(opts: Options): TimeoutSolverFactory
 
-  protected val factoryCache: mutable.Map[Options, TimeoutSolverFactory] = mutable.Map()
-  protected def getFactory(opts: inox.Options = options): TimeoutSolverFactory = {
-    factoryCache.getOrElse(opts, {
-      val res = opts.findOption(inox.optTimeout) match {
-        case Some(to) => createFactory(opts).withTimeout(to)
-        case None => createFactory(opts)
-      }
-      factoryCache(opts) = res
-      res
+  // the VCs are checked in parallel, and each thread asks for the factory of its options
+  protected val factoryCache = ConcurrentLookupMap.empty[Options, TimeoutSolverFactory]
+  protected def getFactory(opts: inox.Options = options): TimeoutSolverFactory =
+    factoryCache.computeIfAbsent(opts)(opts => opts.findOption(inox.optTimeout) match {
+      case Some(to) => createFactory(opts).withTimeout(to)
+      case None => createFactory(opts)
     })
-  }
 
   /** @see [[checkAdtInvariantModel]] */
   protected def getFactoryForVC(vc: VC): TimeoutSolverFactory = vc.kind match {
@@ -113,8 +113,7 @@ trait VerificationChecker { self =>
     try {
       checkVCs(vcs, stopWhen)
     } finally {
-      factoryCache.values.foreach(_.shutdown())
-      factoryCache.clear()
+      factoryCache.drain(_.shutdown())
     }
   }
 
@@ -128,7 +127,7 @@ trait VerificationChecker { self =>
     VerificationChecker.total.addAndGet(vcs.length)
     infoReportVCProgress(VerificationChecker.verified.get(), VerificationChecker.total.get())
 
-    val initMap: Map[VC, VCResult] = vcs.map(vc => vc -> unknownResult).toMap
+    val initMap: Map[VC, VCResult] = vcs.map(vc => vc -> unknownResult).toOrderedMap
 
     import MainHelpers._
     import SimplifierKind._
@@ -154,6 +153,11 @@ trait VerificationChecker { self =>
 
         val sf = getFactoryForVC(vc)
         val res = checkVC(simplifiedVC, vc, sf)
+
+        if (!options.findOptionOrDefault(optSilent) && (res.isValidFromCache || res.isTrivial)) {
+          // VCResultMessage are ReportMessage with sbtPluginOnly at true
+          reporter.info(vc.getPos,VCResultMessage(simplifiedVC, res))
+        }
 
         val shouldStop = stopWhen(res)
         val verif =
@@ -264,7 +268,7 @@ trait VerificationChecker { self =>
       val adtVar = Variable(FreshIdentifier("adt"), adt.getType(using symbols), Seq())
       val newInv = FunctionInvocation(invId, inv.tps, Seq(adtVar))
       val newModel = inox.Model(program)(model.vars + (adtVar.toVal -> newAdt), model.interpretations)
-      val newCondition = exprOps.replace(Map(inv -> newInv), vc.condition)
+      val newCondition = exprOps.replace(OrderedMap(inv -> newInv), vc.condition)
 
       evaluator.eval(newCondition, newModel) match {
         case Successful(BooleanLiteral(false)) => success
@@ -392,6 +396,8 @@ trait VerificationChecker { self =>
             case VCStatus.Valid =>
               reporter.debug(descr)
               reporter.debug(" => VALID")
+              // VCResultMessage are ReportMessage with sbtPluginOnly at true
+              reporter.info(vc.getPos, vcResultMsg)
 
             case VCStatus.Invalid(reason) =>
               reporter.warning(descr)
@@ -399,6 +405,7 @@ trait VerificationChecker { self =>
               if (!reporter.isDebugEnabled(using DebugSectionVerification))
                 reporter.warning(prettify(vc.condition).asString)
               reporter.warning(vc.getPos, " => INVALID")
+              reporter.warning(vc.getPos, vcResultMsg)
               reason match {
                 case VCStatus.CounterExample(cex) =>
                   vc.kind match {

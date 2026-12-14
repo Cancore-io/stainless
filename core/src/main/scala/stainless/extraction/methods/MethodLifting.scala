@@ -3,6 +3,9 @@ package stainless
 package extraction
 package methods
 
+import inox.collections.*
+
+
 import inox.utils.{NoPosition, Position}
 
 class MethodLifting(override val s: Trees, override val t: oo.Trees)
@@ -24,7 +27,7 @@ class MethodLifting(override val s: Trees, override val t: oo.Trees)
       .collectFirst { case s.IsMethodOf(id) => symbols.getClass(id) }.toSeq
       .flatMap { cd =>
         val descendants = cd.descendants(using symbols)
-        val descendantIds = descendants.map(_.id).toSet
+        val descendantIds = descendants.map(_.id).toOrderedSet
 
         val isInvariant = fd.isInvariant
 
@@ -35,20 +38,20 @@ class MethodLifting(override val s: Trees, override val t: oo.Trees)
           .filter { ofd =>
             if (isInvariant) ofd.isInvariant
             else symbolOf(ofd) == symbolOf(fd) // casts are sound after checking `IsMethodOf`
-          }.map(FunctionKey(_): CacheKey).toSet
-      }.toSet)
+          }.map(FunctionKey(_): CacheKey).toOrderedSet
+      }.toOrderedSet)
   })
 
   // The class cache must consider all direct overrides of potential invariants function attached to the class.
   // Note that we could again use the set of transitive overrides here instead of all invariants.
   private final val classCache = new ExtractionCache[s.ClassDef, (t.ClassDef, Seq[t.FunDef])]({
     (cd, symbols) =>
-      val ids = cd.descendants(using symbols).map(_.id).toSet + cd.id
+      val ids = cd.descendants(using symbols).map(_.id).toOrderedSet + cd.id
 
       val invariants = symbols.functions.values.filter { fd =>
         (fd.flags contains s.IsInvariant) &&
         (fd.flags exists { case s.IsMethodOf(id) => ids(id) case _ => false })
-      }.map(FunctionKey(_)).toSet
+      }.map(FunctionKey(_)).toOrderedSet
 
       ClassKey(cd) + SetKey(invariants)
   })
@@ -64,10 +67,11 @@ class MethodLifting(override val s: Trees, override val t: oo.Trees)
 
   private val identity = new IdentityImpl(self.s, self.t)
 
+  // Field types may refer to `this`, as in `{ x: C | x.outer eq this.outer }` (see `xlang.MemberClasses`)
   private class AdtTransformer(override val s: self.s.type, override val t: self.t.type, symbols: s.Symbols)
-    extends oo.ConcreteTreeTransformer(s, t) {
+    extends BaseTransformer(s, t, symbols) {
       def this(symbols: self.s.Symbols) = this(self.s, self.t, symbols)
-      var fieldsMap: Map[Identifier, (t.ValDef, Int)] = Map.empty
+      var fieldsMap: Map[Identifier, (t.ValDef, Int)] = OrderedMap.empty
 
       override def transform(cd: s.ClassDef): t.ClassDef = {
         val env = initEnv
@@ -77,7 +81,7 @@ class MethodLifting(override val s: Trees, override val t: oo.Trees)
 
         cd.fields.zipWithIndex.foreach { case (f, i) => fieldsMap = fieldsMap + (f.id -> (transform(f, env), i)) }
         val newFields = fieldsMap.values.toSeq.sortBy(_._2).map(_._1)
-        fieldsMap = Map.empty
+        fieldsMap = OrderedMap.empty
 
         val newFlags = cd.flags.map(transform(_, env))
 
@@ -111,15 +115,64 @@ class MethodLifting(override val s: Trees, override val t: oo.Trees)
         }
         val cid = symbols.getFunction(id).flags.collectFirst { case s.IsMethodOf(cid) => cid }.get
         val tcd = (ct.tcd +: ct.tcd.ancestors).find(_.id == cid).get
-        t.FunctionInvocation(id, (tcd.tps ++ tps) map transform, (rec +: args) map transform).copiedFrom(e)
+        rootCall(e, rec, id, tps, args, ct).getOrElse(
+          t.FunctionInvocation(id, (tcd.tps ++ tps) map transform, (rec +: args) map transform).copiedFrom(e))
 
       case _ => super.transform(e)
+    }
+
+    /** The call of the method `id` on `rec` through the root declaration of its symbol, which dispatches to
+      * the same override, so that the calls on a value share one term whatever the static type of the receiver.
+      * Abstract classes redeclare methods to narrow their types, such as the outer accessors of
+      * [[xlang.MemberClasses]], and a call through each redeclaration would be its own term, unfolded on its own.
+      *
+      * The call only goes through the root when the redeclarations between the static class of `rec` and the
+      * root have no contract of their own and take the same parameters, so that the call checks and assumes
+      * the same contract. Their return types may narrow that of the root to a class type, to which the result
+      * is cast. */
+    private def rootCall(e: s.Expr, rec: s.Expr, id: Identifier, tps: Seq[s.Type], args: Seq[s.Expr],
+                         ct: s.ClassType)(using s.Symbols): Option[t.Expr] = id match {
+      case sid: SymbolIdentifier =>
+        val tcds = ct.tcd +: ct.tcd.ancestors
+        val defining = tcds.flatMap(tcd => tcd.cd.methods.find(_.symbol == sid.symbol).map(tcd -> symbols.getFunction(_)))
+        val roots = defining.filter { case (tcd, _) => !tcd.ancestors.exists(a => defining.exists(_._1.id == a.id)) }
+        roots match {
+          case Seq((rtcd, rfd)) if rfd.id != id =>
+            val fd = symbols.getFunction(id)
+            val tcd = tcds.find(tcd => fd.flags.contains(s.IsMethodOf(tcd.id))).get
+            // the redeclarations between the static class and the root
+            val between = defining.filter { case (dtcd, dfd) =>
+              dfd.id != rfd.id && (dtcd.id == tcd.id || tcd.ancestors.exists(_.id == dtcd.id))
+            }
+            def signature(dtcd: s.TypedClassDef, dfd: s.FunDef): (Seq[s.Type], s.Type) = {
+              val subst = dtcd.tpSubst ++ (dfd.typeArgs zip rfd.typeArgs)
+              val paramSubst = (dfd.params zip rfd.params).map { case (vd, rvd) => vd -> rvd.toVariable }.toOrderedMap
+              def tpe(tp: s.Type) = s.typeOps.instantiateType(s.typeOps.replaceFromSymbols(paramSubst, tp), subst)
+              (dfd.params.map(vd => tpe(vd.tpe)), tpe(dfd.returnType))
+            }
+            val (rparams, rret) = signature(rtcd, rfd)
+            val compatible = between.forall { case (dtcd, dfd) =>
+              val (params, ret) = signature(dtcd, dfd)
+              dfd.tparams.size == rfd.tparams.size && dfd.params.size == rfd.params.size &&
+                exprOps.deconstructSpecs(dfd.fullBody)._1.isEmpty && params == rparams &&
+                (ret == rret || ret.isInstanceOf[s.ClassType])
+            }
+            if (!compatible) None else {
+              val call = t.FunctionInvocation(rfd.id, (rtcd.tps ++ tps) map transform,
+                (rec +: args) map transform).copiedFrom(e)
+              val (_, expected) = signature(tcd, fd)
+              Some(if (expected == rret) call else
+                t.Annotated(t.AsInstanceOf(call, transform(expected)).copiedFrom(e), Seq(t.DropVCs)).copiedFrom(e))
+            }
+          case _ => None
+        }
+      case _ => None
     }
   }
 
   override final def extract(symbols: s.Symbols): (t.Symbols, ExtractionSummary) = {
     assert(symbols.sorts.isEmpty,
-      "Unexpected sorts in method lifting: " + symbols.sorts.keys.map(_.asString).mkString(", "))
+      "Unexpected sorts in method lifting: " + symbols.sorts.keySet.map(_.asString).mkString(", "))
 
     val classes = new scala.collection.mutable.ListBuffer[t.ClassDef]
     val functions = new scala.collection.mutable.ListBuffer[t.FunDef]
@@ -180,9 +233,9 @@ class MethodLifting(override val s: Trees, override val t: oo.Trees)
 
         val newOverrides = cd.methods(using symbols).map { fid =>
           fid.symbol -> Override(id, Some(fid), ctrees.flatMap(_.get(fid.symbol)))
-        }.toMap
+        }.toOrderedMap
 
-        val noOverrides = ctrees.flatMap(_.keys.toSet).filterNot(newOverrides contains _).map {
+        val noOverrides = ctrees.flatMap(_.keys.toOrderedSet).filterNot(newOverrides contains _).map {
           sym => sym -> Override(id, None, ctrees.flatMap(_.get(sym)))
         }
 
@@ -195,7 +248,7 @@ class MethodLifting(override val s: Trees, override val t: oo.Trees)
     val funs: Map[Symbol, Map[Identifier, Override]] = {
       def rec(fo: Override): Map[Identifier, Override] = {
         val Override(_, fid, children) = fo
-        children.flatMap(rec).toMap ++ fid.map(_ -> fo)
+        children.flatMap(rec).toOrderedMap ++ fid.map(_ -> fo)
       }
 
       overrides.map { case (sym, o) => sym -> rec(o) }
@@ -237,7 +290,7 @@ class MethodLifting(override val s: Trees, override val t: oo.Trees)
     val tpSeq = exprOps.freshenTypeParams(cd.typeArgs).map { tp =>
       tp.copy(flags = tp.flags.filter { case Variance(_) => false case _ => true }).copiedFrom(tp)
     }
-    val tpMap = (cd.typeArgs zip tpSeq).toMap
+    val tpMap = (cd.typeArgs zip tpSeq).toOrderedMap
 
     val ct = s.ClassType(cid, tpSeq).copiedFrom(cd)
     val tcd = ct.tcd(using symbols)
@@ -285,7 +338,7 @@ class MethodLifting(override val s: Trees, override val t: oo.Trees)
         val (tpe, expr) = {
           val ntpMap = descendant.tpSubst ++ (nfd.typeArgs zip fd.typeArgs)
           // The types of the overriding method may depend on its parameters, which are bound to those of `fd`
-          val paramSubst: Map[s.ValDef, s.Expr] = (nfd.params zip fd.params).map { case (vd2, vd1) => vd2 -> vd1.toVariable }.toMap
+          val paramSubst: Map[s.ValDef, s.Expr] = (nfd.params zip fd.params).map { case (vd2, vd1) => vd2 -> vd1.toVariable }.toOrderedMap
           def overrideType(tpe: s.Type): s.Type =
             s.typeOps.instantiateType(s.typeOps.replaceFromSymbols(paramSubst, tpe), ntpMap)
           val args = (fd.params zip nfd.params).map { case (vd1, vd2) =>
@@ -324,7 +377,7 @@ class MethodLifting(override val s: Trees, override val t: oo.Trees)
     // overrides it. Each class without an override must then be abstract and sealed, with all its
     // children fully overriding it (a child without an override inherits the body of `fd`).
     def fullyOverridden(cd: ClassDef, cos: Seq[Override]): Boolean = {
-      val coMap = cos.map(co => co.cid -> co).toMap
+      val coMap = cos.map(co => co.cid -> co).toOrderedMap
       cd.isAbstract && cd.isSealed && cd.children(using symbols).forall { ccd =>
         coMap.get(ccd.id).exists {
           case Override(_, Some(_), _) => true
