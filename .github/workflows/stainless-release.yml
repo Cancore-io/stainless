@@ -114,14 +114,25 @@ jobs:
       run: ./bin/package-standalone.sh
     - name: Build sbt plugin archive
       run: ./bin/package-sbt-plugin.sh
+    - name: Build stainless-dotty-plugin JAR
+      # CAN-4054: publish the single-source prove <-> fuzz compiler plugin JAR as a release asset.
+      run: |
+        sbt -batch -no-colors "stainless-dotty-plugin/packageBin"
+        mapfile -t plugin_jars < <(find frontends/stainless-dotty-plugin/target -maxdepth 2 -type f -name 'stainless-dotty-plugin*.jar' | sort)
+        if [ "${#plugin_jars[@]}" -ne 1 ]; then
+          echo "::error::Expected exactly 1 stainless-dotty-plugin JAR, found ${#plugin_jars[@]}: ${plugin_jars[*]}"
+          exit 1
+        fi
+        cp "${plugin_jars[0]}" "stainless-dotty-plugin-${VERSION}.jar"
+        ./scripts/smoke-dotty-plugin.sh "stainless-dotty-plugin-${VERSION}.jar"
     - name: Checksums
       # canton-contracts pins these hashes in install-prereqs.sh (CAN-3282).
-      run: sha256sum stainless-dotty-standalone-*.zip sbt-stainless.zip > SHA256SUMS && cat SHA256SUMS
+      run: sha256sum stainless-dotty-standalone-*.zip sbt-stainless.zip "stainless-dotty-plugin-${VERSION}.jar" > SHA256SUMS && cat SHA256SUMS
     - name: Push the tag
       run: git push origin "refs/tags/$TAG"
     - name: Create GitHub release
       run: |
-        assets=(stainless-dotty-standalone-*.zip sbt-stainless.zip SHA256SUMS)
+        assets=(stainless-dotty-standalone-*.zip sbt-stainless.zip "stainless-dotty-plugin-${VERSION}.jar" SHA256SUMS)
         if release=$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
           if [[ "$release" == true ]]; then
             gh release upload "$TAG" --clobber "${assets[@]}"
