@@ -116,14 +116,14 @@ jobs:
       run: ./bin/package-sbt-plugin.sh
     - name: Build stainless-dotty-plugin JAR
       # CAN-4054: publish the single-source prove <-> fuzz compiler plugin JAR as a release asset.
+      # build.sbt overrides stainless-dotty-plugin/Compile/packageBin to emit the assembly JAR under frontends/dotty/target.
       run: |
-        sbt -batch -no-colors "stainless-dotty-plugin/packageBin"
-        mapfile -t plugin_jars < <(find frontends/stainless-dotty-plugin/target -maxdepth 2 -type f -name 'stainless-dotty-plugin*.jar' | sort)
-        if [ "${#plugin_jars[@]}" -ne 1 ]; then
-          echo "::error::Expected exactly 1 stainless-dotty-plugin JAR, found ${#plugin_jars[@]}: ${plugin_jars[*]}"
+        plugin_jar="$(sbt -batch -no-colors "print stainless-dotty-plugin/Compile/packageBin" | tr -d '\r' | awk 'NF{line=$0} END{print line}')"
+        if [ -z "$plugin_jar" ] || [ ! -f "$plugin_jar" ]; then
+          echo "::error::Expected stainless-dotty-plugin JAR from sbt, got: '${plugin_jar}'"
           exit 1
         fi
-        cp "${plugin_jars[0]}" "stainless-dotty-plugin-${VERSION}.jar"
+        cp "$plugin_jar" "stainless-dotty-plugin-${VERSION}.jar"
         ./scripts/smoke-dotty-plugin.sh "stainless-dotty-plugin-${VERSION}.jar"
     - name: Checksums
       # canton-contracts pins these hashes in install-prereqs.sh (CAN-3282).

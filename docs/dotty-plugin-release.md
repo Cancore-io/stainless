@@ -12,8 +12,8 @@ duplicated source trees.
 
 ## Release Checks
 
-1. `sbt -batch -no-colors "project stainless-dotty-plugin" packageBin` builds the assembled JAR.
+1. `sbt -batch -no-colors "print stainless-dotty-plugin/Compile/packageBin"` resolves the assembled JAR path (emitted under `frontends/dotty/target/scala-<version>/`).
 2. The workflow copies the built JAR to `stainless-dotty-plugin-${VERSION}.jar`.
-3. `scripts/smoke-dotty-plugin.sh` verifies the JAR exists, is non-empty, and contains `scalac-plugin.xml`.
+3. `scripts/smoke-dotty-plugin.sh` verifies the JAR exists, is non-empty, and contains `plugin.properties` with `pluginClass=stainless.frontends.dotc.StainlessPlugin`.
 4. `SHA256SUMS` records the checksum of `stainless-dotty-standalone-*.zip`, `sbt-stainless.zip`, and `stainless-dotty-plugin-${VERSION}.jar`.
 5. `gh release create` attaches all archives, the plugin JAR, and `SHA256SUMS`.
