@@ -32,6 +32,29 @@ fi
 
 if [[ -n "$PROJECT" ]]; then
   echo "Only verifying the bolts project $PROJECT"
+  # ZipLex exports a 32 GiB heap and starts eight solver workers. Leave room
+  # for native solvers on the 16 GiB hosted runner without editing its proofs.
+  if [[ "$PROJECT" == lexers/regex/ziplex && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+    export ZIPLEX_STAINLESS
+    ZIPLEX_STAINLESS=$(command -v stainless-dotty)
+    wrapper=$(mktemp -d)
+    trap 'rm -rf "$wrapper"' EXIT
+    cat > "$wrapper/stainless-dotty" <<'WRAPPER'
+#!/usr/bin/env bash
+set -eu
+args=()
+for arg in "$@"; do
+  case "$arg" in
+    -Dparallel=*) args+=("-Dparallel=2") ;;
+    *) args+=("$arg") ;;
+  esac
+done
+export _JAVA_OPTIONS="-Xmx8g -Xss64M -XX:+ExitOnOutOfMemoryError"
+exec "$ZIPLEX_STAINLESS" "${args[@]}"
+WRAPPER
+    chmod +x "$wrapper/stainless-dotty"
+    export PATH="$wrapper:$PATH"
+  fi
   bash ./run-one-test.sh stainless-dotty "$PROJECT"
 elif [[ "$FAST_BOLTS" = true ]]; then
   echo "Running the fast bolts tests: all the projects but QOI and ZipLex"
