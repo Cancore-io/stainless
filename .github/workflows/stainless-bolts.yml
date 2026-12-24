@@ -24,7 +24,7 @@ jobs:
   # add a job with `args: --bolts qoi` (and add `qoi` to the nightly run, for the VC cache).
   bolts:
     name: ${{ matrix.name }}
-    runs-on: [self-hosted, linux]
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -83,7 +83,7 @@ jobs:
           echo "JAVA_OPTS=$JAVA_OPTS -XX:ActiveProcessorCount=$PROCESSORS -Djava.io.tmpdir=$JAVA_OPTS_TMP_DIR" >> "$GITHUB_ENV" && \
           echo "SBT_OPTS=-Djava.io.tmpdir=$JAVA_OPTS_TMP_DIR --sbt-dir $JAVA_OPTS_TMP_DIR" >> "$GITHUB_ENV"
     - name: Creating temp folder
-      run: rm -rf $JAVA_OPTS_TMP_DIR && mkdir -p $JAVA_OPTS_TMP_DIR && chmod 777 $JAVA_OPTS_TMP_DIR
+      run: mkdir -p "$JAVA_OPTS_TMP_DIR"
     - name: Install and unpack sbt
       # The launcher of the build's sbt version
       run: |
@@ -105,4 +105,4 @@ jobs:
     - name: Clean up
       # Even after a failure, a timeout or a cancellation, so that jobs don't fill the runners' disk
       if: always()
-      run: rm -rf $JAVA_OPTS_TMP_DIR "$VC_CACHE_DIR"
+      run: rm -rf "$JAVA_OPTS_TMP_DIR" "$VC_CACHE_DIR"
