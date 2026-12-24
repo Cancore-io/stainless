@@ -15,7 +15,7 @@ object NonLinearUse {
   def uniqueness(q: BigInt, r: BigInt, d: BigInt): Boolean = {
     require(q >= 0 && d > 0 && 0 <= r && r < d)
     ghost(divUnique(q * d + r, d, q, r))
-    (q * d + r) / d == q && (q * d + r) % d == r
+    q == (q * d + r) / d && r == (q * d + r) % d
   }.holds
 
   def monotonicity(y1: BigInt, y2: BigInt, d1: BigInt, d2: BigInt): Boolean = {
