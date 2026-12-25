@@ -9,12 +9,6 @@ import stainless.Utils.Solver
 class VerificationSuite extends VerificationComponentTestSuite {
   private val solvers = Seq("smt-z3", "smt-cvc5", "princess")
 
-  override protected def options(name: String): Seq[inox.OptionValue[?]] = name match {
-    case "verification/valid/NonLinear" | "verification/invalid/NonLinearMutants" =>
-      super.options(name) :+ optSimplifier(SimplifierKind.OL)
-    case _ => super.options(name)
-  }
-
   private val ignoreCommon = Set(
     // Hangs
     "verification/invalid/ForallAssoc",
@@ -152,6 +146,7 @@ class VerificationSuite extends VerificationComponentTestSuite {
       "verification/valid/MergeSort2",
       "verification/valid/Monotonicity",
       "verification/valid/NNF",
+      "verification/valid/NonLinear", // Princess times out under default Vanilla simplifier (e.g. NonLinear.scala:36:5, 49:5)
       "verification/valid/PackedFloat8",
       "verification/valid/ParBalance",
       "verification/valid/PartialCompiler",

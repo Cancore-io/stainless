@@ -82,10 +82,10 @@ jobs:
         distribution: temurin
         java-version: '27'
     - name: Setup java options
-      # The runners share one machine, with each other and with its users. Without
-      # -XX:ActiveProcessorCount, each JVM sizes its GC threads, its JIT threads and its default
-      # thread pools for all the processors of the machine. The option replaces the number of
-      # processors that the JVM detects, even with a larger one, hence the minimum with nproc.
+      # Shared-machine sizing applies when inputs.runner == 'personal' (pool uses ephemeral
+      # GitHub-hosted Ubuntu runners). Without -XX:ActiveProcessorCount, each JVM sizes its GC
+      # threads, JIT threads and default thread pools for all processors of the machine. The
+      # option replaces the detected count even if larger, hence the minimum with nproc.
       run: |
           PROCESSORS=$(( $(nproc) < 16 ? $(nproc) : 16 )) && \
           echo "JAVA_OPTS=$JAVA_OPTS -XX:ActiveProcessorCount=$PROCESSORS -Djava.io.tmpdir=$JAVA_OPTS_TMP_DIR" >> "$GITHUB_ENV" && \

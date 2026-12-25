@@ -34,9 +34,12 @@ if [[ -n "$PROJECT" ]]; then
   echo "Only verifying the bolts project $PROJECT"
   # ZipLex exports a 32 GiB heap and starts eight solver workers. Leave room
   # for native solvers on the 16 GiB hosted runner without editing its proofs.
-  if [[ "$PROJECT" == lexers/regex/ziplex && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
-    export ZIPLEX_STAINLESS
-    ZIPLEX_STAINLESS=$(command -v stainless-dotty)
+  normalized_project=${PROJECT#./}
+  while [[ "$normalized_project" == */ ]]; do
+    normalized_project=${normalized_project%/}
+  done
+  if [[ "$normalized_project" == lexers/regex/ziplex && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+    real_stainless=$(command -v stainless-dotty)
     wrapper=$(mktemp -d)
     trap 'rm -rf "$wrapper"' EXIT
     cat > "$wrapper/stainless-dotty" <<'WRAPPER'
@@ -50,8 +53,9 @@ for arg in "$@"; do
   esac
 done
 export _JAVA_OPTIONS="-Xmx8g -Xss64M -XX:+ExitOnOutOfMemoryError"
-exec "$ZIPLEX_STAINLESS" "${args[@]}"
 WRAPPER
+    # shellcheck disable=SC2016
+    printf 'exec %q "${args[@]}"\n' "$real_stainless" >> "$wrapper/stainless-dotty"
     chmod +x "$wrapper/stainless-dotty"
     export PATH="$wrapper:$PATH"
   fi
