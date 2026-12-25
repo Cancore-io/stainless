@@ -1,7 +1,20 @@
 7:7;strictFloor;postcondition;invalid
+9:13;strictFloor;division by zero;valid
 12:7;strictNumeratorMono;postcondition;invalid
+14:19;strictNumeratorMono;division by zero;valid
 17:7;denominatorWrongWay;postcondition;invalid
+19:9;denominatorWrongWay;division by zero;valid
+19:19;denominatorWrongWay;division by zero;valid
 22:7;crossMultiplyFlipped;postcondition;invalid
+24:10;crossMultiplyFlipped;division by zero;valid
+24:21;crossMultiplyFlipped;division by zero;valid
 27:7;mulBoundedNoLowerBound;postcondition;invalid
-32:7;modSumNoOuterMod;postcondition;invalid
-40:5;roundingStrictBound;postcondition;invalid
+34:40;sumWithoutReduction;modulo by zero;valid
+34:40;sumWithoutReduction;modulo by zero;valid
+37:7;modSumNoOuterMod;postcondition;invalid
+39:5;modSumNoOuterMod;precondition;valid
+39:37;modSumNoOuterMod;precondition;valid
+44:13;strictError;precondition;valid
+48:7;roundingStrictBound;postcondition;invalid
+50:5;roundingStrictBound;precondition;valid
+50:26;roundingStrictBound;precondition;valid

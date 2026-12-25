@@ -175,12 +175,12 @@ object NonLinear {
   @ghost @pure @opaque @inlineOnce
   def floorModMul(a: BigInt, b: BigInt, m: BigInt): Unit = {
     require(m > 0)
-    val qa = floorDiv(a, m); val ra = a - qa * m
-    val qb = floorDiv(b, m); val rb = b - qb * m
-    assert(ra == floorMod(a, m) && rb == floorMod(b, m))
+    val qa = floorDiv(a, m); val ra = floorMod(a, m)
+    val qb = floorDiv(b, m); val rb = floorMod(b, m)
+    assert(ra == a - qa * m && rb == b - qb * m)
     val p = ra * rb
-    val qp = floorDiv(p, m); val rp = p - qp * m
-    assert(rp == floorMod(p, m))
+    val qp = floorDiv(p, m); val rp = floorMod(p, m)
+    assert(rp == p - qp * m)
     // a*b = (qa*m + ra)(qb*m + rb) = (qa*qb*m + qa*rb + ra*qb)*m + ra*rb
     val k = qa * qb * m + qa * rb + ra * qb
     assert(a * b == k * m + p)
@@ -290,16 +290,17 @@ object NonLinear {
     mulCancelLt(2 * q - 1, 2 * k + 1, d)
   }.ensuring(_ => roundHalfEven(n, d) <= k)
 
-  /**
-   * Monotone in the rational value: n1/d1 <= n2/d2 (cross-multiplied)
-   * ==>  roundHalfEven(n1, d1) <= roundHalfEven(n2, d2).
-   * Ties go to the even neighbour on both sides, so equal values round equal.
-   */
-  @ghost @pure @opaque @inlineOnce
-  def roundHalfEvenMono(n1: BigInt, d1: BigInt, n2: BigInt, d2: BigInt): Unit = {
-    require(d1 > 0 && d2 > 0 && n1 * d2 <= n2 * d1)
-    val q1 = roundHalfEven(n1, d1)
-    val q2 = roundHalfEven(n2, d2)
+  @ghost @pure @opaque
+  private def distinctEvenGap(a: BigInt, b: BigInt): Unit = {
+    require(a < b && a % 2 == 0 && b % 2 == 0)
+  }.ensuring(_ => a + 1 < b)
+
+  @ghost @pure @opaque
+  private def orderedRoundedValues(n1: BigInt, d1: BigInt, q1: BigInt, n2: BigInt, d2: BigInt, q2: BigInt): Unit = {
+    require(d1 > 0 && d2 > 0 && n1 * d2 <= n2 * d1 &&
+      2 * (q1 * d1 - n1) <= d1 && 2 * (n2 - q2 * d2) <= d2 &&
+      ((2 * (q1 * d1 - n1) == d1) ==> (q1 % 2 == 0)) &&
+      ((2 * (n2 - q2 * d2) == d2) ==> (q2 % 2 == 0)))
     if (q2 < q1) {
       val t = 2 * q1 - 1
       // 2*n1 >= t*d1 and 2*n2 <= (2*q2+1)*d2 <= t*d2
@@ -314,13 +315,26 @@ object NonLinear {
       mulCancelLe(t * d2, 2 * n2, d1)
       assert(2 * n1 == t * d1 && 2 * n2 == t * d2)
       // q1 sits on a tie, so it is even.
-      roundHalfEvenTie(n1, d1)
+      assert(q1 % 2 == 0)
       // q2 >= q1 - 1: else 2*(n2 - q2*d2) = (t - 2*q2)*d2 > d2.
       if (q2 < q1 - 1) mulStrictMonoLeft(BigInt(1), t - 2 * q2, d2)
       assert(q2 == q1 - 1)
       // ... so q2 sits on a tie too, and q1 = q2 + 1 cannot both be even.
-      roundHalfEvenTie(n2, d2)
-      assert(false)
+      assert(q2 % 2 == 0)
+      distinctEvenGap(q2, q1)
     }
+  }.ensuring(_ => q1 <= q2)
+
+  /**
+   * Monotone in the rational value: n1/d1 <= n2/d2 (cross-multiplied)
+   * ==>  roundHalfEven(n1, d1) <= roundHalfEven(n2, d2).
+   * Ties go to the even neighbour on both sides, so equal values round equal.
+   */
+  @ghost @pure @opaque @inlineOnce
+  def roundHalfEvenMono(n1: BigInt, d1: BigInt, n2: BigInt, d2: BigInt): Unit = {
+    require(d1 > 0 && d2 > 0 && n1 * d2 <= n2 * d1)
+    roundHalfEvenTie(n1, d1)
+    roundHalfEvenTie(n2, d2)
+    orderedRoundedValues(n1, d1, roundHalfEven(n1, d1), n2, d2, roundHalfEven(n2, d2))
   }.ensuring(_ => roundHalfEven(n1, d1) <= roundHalfEven(n2, d2))
 }

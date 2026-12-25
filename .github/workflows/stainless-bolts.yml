@@ -24,7 +24,7 @@ jobs:
   # add a job with `args: --bolts qoi` (and add `qoi` to the nightly run, for the VC cache).
   bolts:
     name: ${{ matrix.name }}
-    runs-on: [self-hosted, linux]
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -74,16 +74,15 @@ jobs:
         distribution: temurin
         java-version: 21
     - name: Setup java options
-      # The runners share one machine, with each other and with its users. Without
-      # -XX:ActiveProcessorCount, each JVM sizes its GC threads, its JIT threads and its default
-      # thread pools for all the processors of the machine. The option replaces the number of
-      # processors that the JVM detects, even with a larger one, hence the minimum with nproc.
+      # Runs on ephemeral GitHub-hosted Ubuntu runners (capping ActiveProcessorCount at 16 is
+      # harmless on 4-vCPU hosted runners and still bounds larger machines). Without this option,
+      # each JVM sizes its GC threads, JIT threads and default thread pools for all detected CPUs.
       run: |
           PROCESSORS=$(( $(nproc) < 16 ? $(nproc) : 16 )) && \
           echo "JAVA_OPTS=$JAVA_OPTS -XX:ActiveProcessorCount=$PROCESSORS -Djava.io.tmpdir=$JAVA_OPTS_TMP_DIR" >> "$GITHUB_ENV" && \
           echo "SBT_OPTS=-Djava.io.tmpdir=$JAVA_OPTS_TMP_DIR --sbt-dir $JAVA_OPTS_TMP_DIR" >> "$GITHUB_ENV"
     - name: Creating temp folder
-      run: rm -rf $JAVA_OPTS_TMP_DIR && mkdir -p $JAVA_OPTS_TMP_DIR && chmod 777 $JAVA_OPTS_TMP_DIR
+      run: mkdir -p "$JAVA_OPTS_TMP_DIR"
     - name: Install and unpack sbt
       # The launcher of the build's sbt version
       run: |
@@ -105,4 +104,4 @@ jobs:
     - name: Clean up
       # Even after a failure, a timeout or a cancellation, so that jobs don't fill the runners' disk
       if: always()
-      run: rm -rf $JAVA_OPTS_TMP_DIR "$VC_CACHE_DIR"
+      run: rm -rf "$JAVA_OPTS_TMP_DIR" "$VC_CACHE_DIR"

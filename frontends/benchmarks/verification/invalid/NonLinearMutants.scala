@@ -29,14 +29,24 @@ object NonLinearMutants {
     0 <= a * b && a * b <= aMax * bMax
   }.holds
 
-  def modSumNoOuterMod(a: BigInt, b: BigInt, m: BigInt): Boolean = {
+  private def sumWithoutReduction(a: BigInt, b: BigInt, m: BigInt): Boolean = {
     require(m > 0)
     (a + b).mod(m) == a.mod(m) + b.mod(m)
+  }
+
+  def modSumNoOuterMod(a: BigInt, b: BigInt, m: BigInt): Boolean = {
+    require(m > 0)
+    sumWithoutReduction(1, 1, 2) && sumWithoutReduction(a, b, m)
   }.holds
 
-  def roundingStrictBound(n: BigInt, d: BigInt): Boolean = {
+  private def strictError(n: BigInt, d: BigInt): Boolean = {
     require(d > 0)
     val q = roundHalfEven(n, d)
     2 * (q * d - n) < d && 2 * (n - q * d) < d
+  }
+
+  def roundingStrictBound(n: BigInt, d: BigInt): Boolean = {
+    require(d > 0)
+    strictError(1, 2) && strictError(n, d)
   }.holds
 }
